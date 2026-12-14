@@ -1,0 +1,2435 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Проверка практики АСОС и ПОКС в учебных ВМ Debian 13. Python 3.10+, без pip.
+
+Пример: python3 proverka_biletov.py --subject asos --ticket 18
+Один файл содержит все 60 билетов. Справка: --help; список: --list.
+"""
+from __future__ import annotations
+
+import argparse
+import configparser
+import csv
+import gzip
+import hashlib
+import html.parser
+import http.client
+import ipaddress
+import json
+import os
+import re
+import shlex
+import signal
+import socket
+import ssl
+import stat
+import struct
+import subprocess
+import sys
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urljoin, urlsplit
+from xml.etree import ElementTree
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+VERSION = '1.0'
+SUBJECTS = {'asos': 'АСОС, МДК 02.01', 'poks': 'ПОКС, МДК 02.02'}
+ROLES = {'srv':'сервер', 'client':'клиент', 'srv1':'SRV-1', 'srv2':'SRV-2',
+         'pc1':'PC-1', 'pc2':'PC-2', 'rtr1':'RTR-1', 'rtr2':'RTR-2', 'fw1':'FW-1',
+         'edge1':'EDGE-1', 'control':'узел управления', 'admin':'разрешённый клиент',
+         'limited':'ограниченный клиент', 'local':'узел с результатом'}
+GOOD = {'ok', 'manual_ok'}
+BAD = {'fail', 'manual_fail'}
+LABELS = {'ok':'ОК', 'fail':'НЕ СОВПАЛО', 'pending':'НУЖНА ПРОВЕРКА',
+          'manual_ok':'ПОДТВЕРЖДЕНО ВРУЧНУЮ', 'manual_fail':'НЕ ВЫПОЛНЕНО ПО ДЕМОНСТРАЦИИ',
+          'other':'ДРУГОЙ УЗЕЛ', 'skipped':'ПРОПУЩЕНО'}
+BIN_PATH = '/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin'
+NET_TIMEOUT = 3.0
+DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+PRIVATE_NETS = tuple(ipaddress.ip_network(n) for n in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','169.254.0.0/16','127.0.0.0/8','fc00::/7','fe80::/10','::1/128'))
+
+class Pending(Exception):
+    """Данных или прав недостаточно, вывод о выполнении сделать нельзя."""
+
+@dataclass(frozen=True)
+class Result:
+    status: str
+    note: str
+
+
+def result(ok, yes, no):
+    return Result('ok' if ok else 'fail', yes if ok else no)
+
+
+def pending(note):
+    return Result('pending', note)
+
+
+@dataclass(frozen=True)
+class Param:
+    key: str
+    label: str
+    default: str | None = None
+    optional: bool = False
+
+
+def I(key, label, default=None):
+    return Param(key, label, default)
+
+
+def O(key, label, default=None):
+    return Param(key, label, default, True)
+
+
+@dataclass(frozen=True)
+class Check:
+    stage: str
+    role: str
+    title: str
+    probe: str
+    args: dict
+    proof: str = ''
+
+
+def Q(stage, role, title, probe, *, proof='', **kw):
+    assert role in ROLES and stage in (1, 2)
+    return Check(str(stage), role, title, probe, kw, proof)
+
+
+def M(stage, role, title, proof):
+    return Q(stage, role, title, 'manual', proof=proof)
+
+
+def clean(value, size=240):
+    return ' '.join(''.join(c for c in str(value) if c.isprintable() or c in '\t\n').split())[:size]
+
+
+def ask(prompt):
+    try:
+        return input(prompt).strip()
+    except EOFError:
+        return ''
+
+
+class Context:
+    def __init__(self, values, silent):
+        self.values = values
+        self.silent = silent
+        self.cache = {}
+
+    def value(self, item):
+        if isinstance(item, tuple):
+            return tuple(self.value(x) for x in item)
+        if not isinstance(item, Param):
+            return item
+        if item.key not in self.values:
+            if self.silent:
+                value = item.default or ''
+            else:
+                suffix = f' [{item.default}]' if item.default else (' [Enter — пропуск]' if item.optional else '')
+                value = ask(f'  {item.label}{suffix}: ')
+                if value == '-':
+                    value = ''
+                else:
+                    value = value or item.default or ''
+            self.values[item.key] = value
+        value = self.values[item.key]
+        if len(value) > 2048 or any(ord(c) < 32 for c in value):
+            raise Pending('Некорректное значение параметра ' + item.key)
+        if not value and not item.optional:
+            raise Pending(f'Не указан параметр: {item.label} (--set {item.key}=…)')
+        return value
+
+    def params(self, check):
+        return {key:self.value(value) for key,value in check.args.items()}
+
+
+def binary(*names):
+    for name in names:
+        if not re.fullmatch(r'[A-Za-z0-9._+-]+', name):
+            raise ValueError('Некорректное имя программы')
+        for directory in BIN_PATH.split(':'):
+            p = Path(directory) / name
+            if p.is_file() and os.access(p, os.X_OK):
+                return str(p)
+    return None
+
+
+def call(tool, *args, timeout=5.0):
+    names = (tool,) if isinstance(tool, str) else tool
+    exe = binary(*names)
+    if not exe:
+        raise Pending('Нет утилиты: ' + ' / '.join(names))
+    env = {k:v for k,v in os.environ.items() if k in ('HOME','USER','LOGNAME','DISPLAY','WAYLAND_DISPLAY','XDG_RUNTIME_DIR','XDG_CONFIG_HOME','XDG_DATA_HOME','XDG_DATA_DIRS','DBUS_SESSION_BUS_ADDRESS','XDG_CURRENT_DESKTOP','DESKTOP_SESSION')}
+    env.update(PATH=BIN_PATH, LC_ALL='C.UTF-8', LANG='C.UTF-8', SYSTEMD_PAGER='cat', PAGER='cat')
+    try:
+        return subprocess.run([exe, *map(str, args)], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              env=env, encoding='utf-8', errors='replace', timeout=timeout,
+                              check=False)
+    except subprocess.TimeoutExpired as e:
+        raise Pending(f'Команда {names[0]} не ответила за {timeout:g} с') from e
+    except OSError as e:
+        raise Pending(f'Не удалось запустить {names[0]}') from e
+
+
+def output(tool, *args, timeout=5.0, note=None):
+    p = call(tool, *args, timeout=timeout)
+    if p.returncode:
+        name = tool if isinstance(tool, str) else tool[0]
+        raise Pending(note or f'{name} не вернул данные (код {p.returncode}); проверьте узел и права')
+    return p.stdout
+
+
+def as_json(s):
+    try:
+        return json.loads(s)
+    except json.JSONDecodeError as e:
+        raise Pending('Утилита не вернула ожидаемые структурированные данные') from e
+
+
+def inspect_file(path, limit=1_000_000, *, tail=False):
+    p = Path(path).expanduser().resolve()
+    if not p.is_file():
+        raise Pending('Нет доступного обычного файла: ' + clean(p))
+    try:
+        with p.open('rb') as f:
+            if tail and p.stat().st_size > limit:
+                f.seek(-limit, 2)
+            data = f.read(limit + 1)
+    except PermissionError as e:
+        raise Pending('Нет прав на чтение ' + clean(p)) from e
+    if len(data) > limit:
+        raise Pending('Файл больше допустимого размера для этой проверки')
+    return data
+
+
+def read_text(path, limit=1_000_000, **opt):
+    return inspect_file(path, limit, **opt).decode('utf-8', 'replace')
+
+
+def portnum(port):
+    try:
+        n = int(port)
+    except (ValueError, TypeError) as e:
+        raise Pending('Укажите числовой TCP/UDP-порт') from e
+    if not 1 <= n <= 65535:
+        raise Pending('Порт должен быть в диапазоне 1–65535')
+    return n
+
+
+def addr(value):
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError as e:
+        raise Pending('Укажите корректный IP-адрес') from e
+
+
+def dnsname(value):
+    try:
+        name = value.rstrip('.').encode('idna').decode('ascii').lower()
+    except UnicodeError as e:
+        raise Pending('Некорректное DNS-имя') from e
+    if not name or len(name) > 253 or not all(re.fullmatch(r'[a-z0-9_][a-z0-9_-]{0,62}', part) for part in name.split('.')):
+        raise Pending('Некорректное DNS-имя')
+    return name
+
+
+def lab_ip(ip):
+    a = ipaddress.ip_address(ip)
+    if a.version == 6 and a.ipv4_mapped:
+        a = a.ipv4_mapped
+    return not a.is_multicast and not a.is_unspecified and any(a in net for net in PRIVATE_NETS)
+
+
+def resolve(host):
+    host = host.strip('[]')
+    try:
+        values = [str(ipaddress.ip_address(host))]
+    except ValueError:
+        try:
+            values = list(dict.fromkeys(r[4][0] for r in socket.getaddrinfo(dnsname(host), 0, type=socket.SOCK_STREAM)))
+        except OSError as e:
+            raise Pending(f'На этом узле не разрешается имя {clean(host)}. Укажите адрес ВМ или проверьте DNS.') from e
+    if not values or any(not lab_ip(ip) for ip in values):
+        raise Pending('Нужен адрес учебной сети (частный IP или loopback). Внешние адреса не опрашиваются.')
+    return values
+
+
+def hostport(host, port):
+    return f'[{host}]:{port}' if ':' in host else f'{host}:{port}'
+
+
+def connect(host, port):
+    last = OSError('Нет адреса')
+    for ip in resolve(host)[:3]:
+        try:
+            return socket.create_connection((ip, portnum(port)), timeout=NET_TIMEOUT)
+        except OSError as e:
+            last = e
+    raise last
+
+
+def iface_name(s):
+    if not re.fullmatch(r'[a-zA-Z0-9_.:-]{1,32}', s) or s.startswith('-'):
+        raise Pending('Некорректное имя интерфейса')
+    return s
+
+
+def account(s):
+    if not re.fullmatch(r'[\w.][\w.@\\+ -]{0,100}', s, re.UNICODE):
+        raise Pending('Некорректное имя учётной записи или группы')
+    return s
+
+
+def machine_addresses():
+    return as_json(output('ip','-j','address','show'))
+
+
+def approved_package(name):
+    if not re.fullmatch(r'[a-z0-9][a-z0-9+.-]*(?::[a-z0-9][a-z0-9-]*)?',name):
+        raise Pending('Укажите имя пакета Debian, например firefox-esr')
+    return name
+
+
+def installed(pkg):
+    p = call('dpkg-query','-W','-f=${db:Status-Status}\t${Version}',approved_package(pkg))
+    return p.stdout.strip().split('\t',1)[1] if p.returncode == 0 and p.stdout.startswith('installed\t') else ''
+
+
+def running_processes():
+    proc = Path('/proc')
+    for p in proc.iterdir():
+        if not p.name.isdigit():
+            continue
+        try:
+            name = (p/'comm').read_text(errors='replace').strip()
+            args = (p/'cmdline').read_bytes()[:4096].decode('utf-8','replace').split('\0')
+            with (p/'status').open(errors='replace') as f:
+                state = next((line.split()[1] for line in f if line.startswith('State:')), '')
+            if state not in ('Z','X') and args[0]:
+                yield name, args
+        except (OSError, IndexError):
+            continue
+
+
+def process_matches(name, argv, names):
+    exe = Path(argv[0].split(': ',1)[0]).name
+    return name in names or exe in names
+
+
+def active_unit(name):
+    if not binary('systemctl'):
+        return False
+    p = call('systemctl','is-active',name,timeout=3.0)
+    return p.returncode == 0 and p.stdout.strip() == 'active'
+
+
+def probe_manual(ctx, **kw):
+    return pending('Покажите результат преподавателю.')
+
+
+def probe_tool(ctx, names):
+    found = binary(*names)
+    return result(found, f'Найдена утилита {Path(found).name if found else ""}.', 'Не найдена утилита: ' + ' / '.join(names))
+
+
+def probe_packages(ctx, sets):
+    found, missing = [], []
+    for choices in sets:
+        for alt in choices.split('|'):
+            v = installed(alt)
+            if v:
+                found.append(alt + ' ' + clean(v,75))
+                break
+        else:
+            missing.append(choices.replace('|',' / '))
+    return result(not missing, 'Установлено: ' + ', '.join(found), 'Пакет не найден: ' + ', '.join(missing) + '. Если установлен иным способом, покажите запуск.')
+
+
+def probe_distinct(ctx, first, second, third=''):
+    values = [x.casefold() for x in (first,second,third) if x]
+    return result(len(set(values))==len(values),'Указаны разные значения.','Часть указанных значений совпадает.')
+
+
+def probe_service(ctx, units=(), procs=()):
+    for unit in units:
+        if active_unit(unit):
+            return Result('ok', f'Служба {unit} активна.')
+    for name, av in running_processes():
+        if process_matches(name,av,procs):
+            return Result('ok', f'Обнаружен работающий процесс {clean(name,50)}.')
+    return Result('fail','Указанная служба или её процесс на выбранном узле не обнаружены.')
+
+
+def probe_ping(ctx, host):
+    ip = resolve(host)[0]
+    p = call('ping','-n','-c','1','-W','2','--',ip,timeout=3.5)
+    if p.returncode:
+        return pending(f'{ip} не подтвердил доступность по ICMP. Если ICMP закрыт, покажите связь по рабочему протоколу.')
+    return Result('ok',f'Тестовый ICMP-запрос к {ip} получил ответ.')
+
+
+def probe_tcp(ctx, host, port, ssh=False, blocked=False):
+    target = hostport(host,portnum(port))
+    try:
+        with connect(host,port) as s:
+            if blocked:
+                return Result('fail',f'TCP-соединение с {target} установилось с этого узла.')
+            if ssh:
+                data=b''
+                while len(data)<1024 and not re.search(rb'(?m)^SSH-(?:2\.0|1\.99)-',data):
+                    b=s.recv(512)
+                    if not b: break
+                    data+=b
+                if not re.search(rb'(?m)^SSH-(?:2\.0|1\.99)-',data):
+                    return Result('fail', f'{target}: TCP доступен, приветствие SSH не получено.')
+        return Result('ok',f'{target}: ' + ('узел ответил приветствием SSH; вход отдельно' if ssh else 'TCP-соединение установилось'))
+    except (TimeoutError, ConnectionRefusedError):
+        if blocked:
+            return Result('ok',f'{target}: TCP-соединение с этого узла не установилось. Сверьте с успешным доступом с разрешённого узла.')
+        return Result('fail',f'{target}: соединение отклонено или истекло время ожидания.')
+    except OSError:
+        return pending(f'{target}: соединение не проверено. Проверьте маршрут и адрес.')
+
+
+class VisibleText(html.parser.HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.depth = 0
+        self.words = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ('script','style','template','noscript'):
+            self.depth += 1
+
+    def handle_endtag(self, tag):
+        if tag in ('script','style','template','noscript'):
+            self.depth=max(0,self.depth-1)
+
+    def handle_data(self, data):
+        if self.depth==0:
+            self.words.append(data)
+
+
+def parse_url(url):
+    if '://' not in url:
+        url='http://'+url
+    try:
+        u=urlsplit(url)
+        p=u.port or (443 if u.scheme=='https' else 80)
+        h=u.hostname
+    except ValueError as e:
+        raise Pending('Некорректный адрес HTTP(S)') from e
+    if u.scheme not in ('http','https') or not h or u.username or u.password:
+        raise Pending('Нужен URL HTTP(S) без логина и пароля')
+    # Проверка Host/SNI отдельно от выбранного адреса соединения.
+    try:
+        h=str(ipaddress.ip_address(h))
+    except ValueError:
+        h=dnsname(h)
+    if any(ord(c)<32 or ord(c)>126 for c in u.path+u.query):
+        raise Pending('Используйте обычный URL; пробелы и кириллицу в пути закодируйте')
+    return u,h,portnum(p)
+
+
+def tls_context(ca_file):
+    if ca_file:
+        ca = Path(ca_file).expanduser().resolve()
+        if not ca.is_file():
+            raise Pending('Файл учебного корневого сертификата не найден')
+        c=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        try:
+            c.load_verify_locations(cafile=str(ca))
+        except (ssl.SSLError,OSError) as e:
+            raise Pending('Не удалось прочитать сертификат CA в формате PEM') from e
+    else:
+        c=ssl.create_default_context()
+    c.hostname_checks_common_name=False
+    return c
+
+
+def http_get(url, ip_override='', ca_file='', follow=True):
+    u,h,p=parse_url(url)
+    initial=(u.scheme,h,p)
+    base=url if '://' in url else 'http://'+url
+    for _ in range(4):
+        u,h,p=parse_url(base)
+        # Не используется прокси из окружения и не отправляются пароли, cookies или формы.
+        s=connect(ip_override or h,p)
+        try:
+            if u.scheme=='https':
+                s=tls_context(ca_file).wrap_socket(s,server_hostname=h)
+            conn=http.client.HTTPConnection(h,p,timeout=NET_TIMEOUT)
+            conn.sock=s
+            try:
+                path=u.path or '/'
+                if u.query:
+                    path += '?'+u.query
+                default_port=443 if u.scheme=='https' else 80
+                header_host=('['+h+']' if ':' in h else h) if p==default_port else hostport(h,p)
+                conn.request('GET',path,headers={'Host':header_host,'User-Agent':'ExamCheck/1.0','Connection':'close','Accept-Encoding':'identity'})
+                resp=conn.getresponse()
+                headers={k.lower():v for k,v in resp.getheaders()}
+                code=resp.status
+                body=resp.read(384_000)
+            finally:
+                conn.close()
+        finally:
+            s.close()
+        if code in (301,302,303,307,308) and headers.get('location') and follow:
+            nxt=urljoin(base,headers['location'])
+            nu,nh,np=parse_url(nxt)
+            if (nu.scheme,nh,np)!=initial:
+                raise Pending(f'HTTP {code}: переход на другой адрес не выполнялся. Укажите конечный URL.')
+            base=nxt
+        else:
+            return code,headers,body
+    raise Pending('Страница перенаправляет по кругу либо слишком много раз')
+
+
+def visible(body, headers):
+    m=re.search(r'charset\s*=\s*["\']?([\w-]+)',headers.get('content-type',''),flags=re.I)
+    encoding=m[1].lower() if m else 'utf-8'
+    if encoding not in ('utf-8','utf8','windows-1251','cp1251','koi8-r','iso-8859-1','us-ascii'):
+        encoding='utf-8'
+    t=body.decode(encoding,'replace')
+    if '<' in t and '>' in t:
+        p=VisibleText();p.feed(t);p.close()
+        t=' '.join(s.strip() for s in p.words if s.strip())
+    return ' '.join(t.split()).casefold()
+
+
+def probe_http(ctx, url, marker='', address='', ca='', https=False, site='', port=0, mode='ok', custom=False):
+    u,h,p=parse_url(url)
+    if https and u.scheme!='https':
+        return Result('fail','Для этого пункта требуется HTTPS.')
+    if site and h!=dnsname(site):
+        return Result('fail',f'В билете указан сайт {site}, получено имя {h}.')
+    if port and p!=port:
+        return Result('fail',f'В билете нужен порт {port}; в URL указан {p}.')
+    try:
+        code,headers,body=http_get(url,address,ca,mode=='ok')
+    except ssl.SSLCertVerificationError:
+        return pending('TLS не прошёл проверку имени, срока или цепочки доверия. Укажите учебный CA (PEM) или покажите доверие в браузере.')
+    except ssl.SSLError:
+        return Result('fail','TLS-соединение с указанным узлом не установилось.')
+    except (OSError,http.client.HTTPException):
+        return Result('fail','Страница по указанному адресу не ответила на HTTP(S)-запрос с этого узла.')
+    if mode=='basic_challenge':
+        ok=code==401 and bool(re.search(r'\bBasic\b', headers.get('www-authenticate',''), re.I))
+        return result(ok,'Получен HTTP 401 с запросом Basic Authentication без учётных данных.',f'Получен HTTP {code}; запрос Basic Authentication не подтверждён.')
+    if mode=='https_redirect':
+        lu,lh,_=parse_url(urljoin(url,headers['location'])) if headers.get('location') else (None,None,None)
+        ok=code in (301,302,303,307,308) and lu is not None and lu.scheme=='https' and lh==h
+        return result(ok,f'HTTP {code} перенаправляет на HTTPS того же сайта.',f'HTTP {code}: перенаправление на HTTPS того же сайта не подтверждено.')
+    if not 200<=code<300:
+        return Result('fail',f'Получен HTTP {code}; успешный ответ приложения не подтверждён.')
+    page=visible(body,headers)
+    if marker and ' '.join(marker.split()).casefold() not in page:
+        return Result('fail',f'Получен HTTP {code}, но указанного текста нет на проверенной странице.')
+    if custom and not marker and ('welcome to nginx!' in page or 'apache2 debian default page' in page):
+        return Result('fail','Открылась стандартная страница сервера. Укажите адрес страницы студента.')
+    return Result('ok',f'HTTP {code}' + (', проверен TLS' if u.scheme=='https' else '') + (', контрольный текст найден.' if marker else ', страница отвечает.'))
+
+
+# Обычные диагностические запросы DNS. Не выполняет перенос зон или подбор имён.
+DNS_TYPES={'A':1,'CNAME':5,'PTR':12,'AAAA':28,'SRV':33}
+
+
+def dns_decode(packet, start):
+    offset=start; seen=set(); labels=[]; end=None
+    while True:
+        if offset>=len(packet) or offset in seen or len(seen)>128:
+            raise ValueError('Некорректное имя DNS')
+        seen.add(offset)
+        n=packet[offset];offset+=1
+        if n==0:
+            return '.'.join(labels).casefold(),end or offset
+        if n & 0xC0 == 0xC0:
+            if offset>=len(packet): raise ValueError('Неполный указатель DNS')
+            if end is None: end=offset+1
+            offset=((n&0x3f)<<8)|packet[offset]
+        elif n>63 or offset+n>len(packet):
+            raise ValueError('Некорректная метка DNS')
+        else:
+            labels.append(packet[offset:offset+n].decode('ascii'));offset+=n
+
+
+def exact_read(s,n):
+    data=bytearray()
+    while len(data)<n:
+        part=s.recv(n-len(data))
+        if not part:
+            raise OSError('Короткий ответ')
+        data.extend(part)
+    return bytes(data)
+
+
+def dns_records(packet, txid, name, kind):
+    rid,flags,qd,an,_,_=struct.unpack_from('!HHHHHH',packet)
+    if rid!=txid or not flags&0x8000 or qd!=1:
+        raise ValueError('Ответ не соответствует запросу')
+    question,pos=dns_decode(packet,12)
+    qt,qc=struct.unpack_from('!HH',packet,pos);pos+=4
+    if question!=name or qt!=kind or qc!=1:
+        raise ValueError('Вопрос в ответе DNS не совпал')
+    if flags&0x000f:
+        return flags&0x000f,[]
+    answers=[]
+    for _ in range(min(an,256)):
+        owner,pos=dns_decode(packet,pos)
+        rr,rc,_,rl=struct.unpack_from('!HHIH',packet,pos);pos+=10
+        end=pos+rl
+        if end>len(packet): raise ValueError('Короткая запись DNS')
+        if rc==1 and rr in (1,28) and rl==(4 if rr==1 else 16):
+            answers.append((owner,rr,str(ipaddress.ip_address(packet[pos:end]))))
+        elif rc==1 and rr in (5,12):
+            value,after=dns_decode(packet,pos)
+            if after<=end: answers.append((owner,rr,value))
+        elif rc==1 and rr==33 and rl>=7:
+            srv_port=struct.unpack_from('!H',packet,pos+4)[0]
+            value,after=dns_decode(packet,pos+6)
+            if after<=end: answers.append((owner,rr,(srv_port,value)))
+        pos=end
+    return 0,answers
+
+
+def query_dns(host,port,name,typ):
+    name=dnsname(name); kind=DNS_TYPES[typ]
+    txid=int.from_bytes(os.urandom(2),'big')
+    packet=struct.pack('!HHHHHH',txid,0x0100,1,0,0,0)+b''.join(bytes([len(c)])+c.encode('ascii') for c in name.split('.'))+b'\0'+struct.pack('!HH',kind,1)
+    ip=resolve(host)[0]; port=portnum(port)
+    try:
+        with socket.socket(socket.AF_INET6 if ':' in ip else socket.AF_INET,socket.SOCK_DGRAM) as s:
+            s.settimeout(NET_TIMEOUT); s.connect((ip,port)); s.send(packet); data=s.recv(4096)
+        rid,flags=struct.unpack_from('!HH',data)
+        if rid==txid and flags&0x8200==0x8200:
+            with connect(ip,port) as s:
+                s.sendall(struct.pack('!H',len(packet))+packet)
+                data=exact_read(s,struct.unpack('!H',exact_read(s,2))[0])
+        return dns_records(data,txid,name,kind)
+    except (OSError,ValueError,struct.error) as e:
+        raise Pending(f'DNS {hostport(ip,port)} не дал пригодного ответа для {name}') from e
+
+
+def probe_dns(ctx, server, name, expected='', typ='A', port=53, zone=''):
+    qname=ipaddress.ip_address(addr(name)).reverse_pointer if typ=='PTR' else dnsname(name)
+    if zone and not qname.endswith('.'+dnsname(zone)):
+        return Result('fail',f'Имя должно относиться к зоне {zone}.')
+    val=addr(expected) if expected and typ in ('A','AAAA') else dnsname(expected) if expected else None
+    code,records=query_dns(server,port,qname,typ)
+    allowed={qname}
+    for _ in range(len(records)):
+        extended=allowed|{v for n,t,v in records if n in allowed and t==5}
+        if extended==allowed: break
+        allowed=extended
+    values=[v for n,t,v in records if t==DNS_TYPES[typ] and n in (allowed if typ in ('A','AAAA') else {qname})]
+    match=val in values if val is not None else bool(values)
+    return result(match,f'{typ} {qname}: ' + clean(values),f'{typ} {qname}: ожидаемая запись не найдена (код DNS {code}; ответы: {clean(values)}).')
+
+
+def probe_resolve(ctx,name,expected):
+    expected=addr(expected); name=dnsname(name)
+    try:
+        found={r[4][0] for r in socket.getaddrinfo(name,0,type=socket.SOCK_STREAM)}
+    except OSError:
+        return Result('fail',f'На этом узле не разрешается {name}.')
+    return result(expected in found,f'Системный резолвер: {name} → {expected}.',f'Системный резолвер не вернул для {name} ожидаемый адрес {expected}.')
+
+
+def probe_domain_dns(ctx,server,domain):
+    d=dnsname(domain)
+    pairs=[('_ldap._tcp.dc._msdcs.'+d,389),('_kerberos._tcp.'+d,88)]
+    for query,p in pairs:
+        _, rows=query_dns(server,53,query,'SRV')
+        if not any(n==query and t==33 and v[0]==p and v[1] for n,t,v in rows):
+            return Result('fail',f'Нет записи SRV {query} с портом {p}.')
+    return Result('ok','DNS вернул записи обнаружения LDAP и Kerberos для '+d+'.')
+
+
+def probe_ntp(ctx,host,port=123):
+    ip=resolve(host)[0];sport=portnum(port)
+    request=bytearray(48); request[0]=0x23
+    now=datetime.now().timestamp()+2208988800
+    token=struct.pack('!II',int(now)&0xffffffff,int((now-int(now))*2**32))
+    request[40:48]=token
+    try:
+        with socket.socket(socket.AF_INET6 if ':' in ip else socket.AF_INET,socket.SOCK_DGRAM) as s:
+            s.settimeout(NET_TIMEOUT);s.connect((ip,sport));s.send(request);r=s.recv(256)
+    except OSError:
+        return Result('fail',f'{hostport(ip,sport)}: не получен ответ NTP.')
+    ok=len(r)>=48 and r[0]&7==4 and r[0]>>6!=3 and 1<=r[1]<=15 and r[24:32]==token and any(r[40:48])
+    return result(ok,f'NTP {ip}: сервер ответил на запрос, stratum {r[1] if len(r)>1 else "?"}.','Пришедший ответ NTP не подтверждает синхронизированный источник.')
+
+
+def probe_chrony(ctx,source):
+    expected=set(resolve(source))
+    data=output('chronyc','-n','sources',note='chronyc не смог получить состояние синхронизации')
+    selected=[cols[1] for row in data.splitlines() if (cols:=row.split()) and len(cols)>=2 and cols[0] in ('^*','^+','=*','=+')]
+    return result(bool(expected.intersection(selected)),f'Источник {source} выбран или участвует в синхронизации.',f'Узел не синхронизируется с указанным источником {source}.')
+
+
+def probe_ntp_access(ctx,client,other):
+    a,b=addr(client),addr(other)
+    if a==b or not lab_ip(a) or not lab_ip(b):
+        raise Pending('Нужны два разных адреса учебных узлов.')
+    def permission(ip):
+        p=call('chronyc','-n','accheck',ip)
+        m=re.search(r'(?im)^\s*(208|209)\s+Access\s+(allowed|denied)',p.stdout)
+        if not m: raise Pending('chronyc не показал текущие правила доступа. Проверьте права на сокет chrony.')
+        return m[2].casefold()
+    x,y=permission(a),permission(b)
+    return result(x=='allowed' and y=='denied',f'В правилах chrony {a} разрешён, {b} запрещён.','Результат chrony не совпадает с заявленным разделением доступа.')
+
+def probe_ip(ctx, address='', interface='', static=False):
+    interfaces=machine_addresses()
+    if interface:
+        interfaces=[d for d in interfaces if d.get('ifname')==iface_name(interface)]
+    if address:
+        address=addr(address)
+    addresses=[(d.get('ifname'),a) for d in interfaces for a in d.get('addr_info',()) if a.get('scope')=='global' and (not address or a.get('local')==address)]
+    if not addresses:
+        return Result('fail','На указанном интерфейсе нужный сетевой адрес не найден.')
+    if static:
+        candidates=[(n,a) for n,a in addresses if not a.get('dynamic') and a.get('valid_life_time') in (4294967295,'forever')]
+        if not candidates:
+            return pending('Адрес есть, но постоянную настройку по состоянию интерфейса подтвердить не удалось.')
+        n,a=candidates[0]
+        return Result('ok',f'На {n} есть адрес {a["local"]}/{a["prefixlen"]} без срока аренды. Сохранение после перезапуска можно показать отдельно.')
+    n,a=addresses[0]
+    return Result('ok',f'{n}: {a["local"]}/{a["prefixlen"]}.')
+
+
+def probe_hostname(ctx,expected):
+    expected=dnsname(expected)
+    actual=socket.gethostname().rstrip('.').casefold()
+    return result(actual==expected,f'Текущее имя узла: {actual}.',f'Имя узла {actual}, ожидалось {expected}.')
+
+
+def dhcp_data(interface):
+    body=[]
+    sysindex=Path('/sys/class/net')/interface/'ifindex'
+    try:
+        index=sysindex.read_text().strip()
+        p=Path('/run/systemd/netif/leases')/index
+        if p.is_file(): body.append(read_text(p,65536))
+    except (OSError,Pending): pass
+    if binary('nmcli'):
+        v=call('nmcli','-g','DHCP4.OPTION','device','show',interface,timeout=3.0)
+        if not v.returncode: body.append(v.stdout.replace(r'\:', ':'))
+    return '\n'.join(body)
+
+
+def probe_dhcp(ctx,interface='',expected='',dns='',router=''):
+    if expected: expected=addr(expected)
+    candidates=[]
+    for link in machine_addresses():
+        name=link.get('ifname','')
+        if name=='lo' or (interface and name!=iface_name(interface)): continue
+        for a in link.get('addr_info',[]):
+            if a.get('family')!='inet' or a.get('scope')!='global': continue
+            if expected and a.get('local')!=expected: continue
+            lease=dhcp_data(iface_name(name))
+            leased=bool(re.search(r'(?im)^(?:ADDRESS|ip_address)\s*=\s*'+re.escape(a['local'])+r'\s*$',lease))
+            dynamic=bool(a.get('dynamic') or 'dynamic' in a.get('flags',()))
+            candidates.append((dynamic or leased,name,a,lease))
+    if not candidates:
+        return Result('fail','На клиенте не найден ожидаемый IPv4-адрес.')
+    status,name,a,lease=max(candidates,key=lambda x:x[0])
+    if not status:
+        return pending(f'{a["local"]} назначен, но динамическую аренду не удалось подтвердить. Покажите сведения DHCP-клиента.')
+    if dns:
+        dns=addr(dns)
+        lines=re.findall(r'(?im)^(?:DNS|domain_name_servers)\s*=\s*(.*?)\s*$',lease)
+        if not lines:
+            return pending(f'{a["local"]} получен динамически; опции DNS аренды не видны. Покажите опцию DHCP на клиенте.')
+        if not any(dns in set(re.split(r'[,\s]+',line.strip('" '))) for line in lines):
+            return Result('fail',f'Клиент получил адрес, но в аренде не найден DNS {dns}.')
+    if router:
+        router=addr(router)
+        routes=as_json(output('ip','-j','route','show','default'))
+        if not any(r.get('gateway')==router and r.get('dev')==name for r in routes):
+            return Result('fail',f'Клиент не использует ожидаемый шлюз {router} на {name}.')
+    return Result('ok',f'Динамический адрес {a["local"]}/{a["prefixlen"]} на {name}' + (f', DHCP DNS {dns}' if dns else '') + '.')
+
+
+def probe_ospf(ctx, routes=False, area0=False, md5=False, interface=''):
+    if md5:
+        suffix=' '+iface_name(interface) if interface else ''
+        info=output('vtysh','-c','show ip ospf interface'+suffix)
+        if not re.search(r'(?im)\bmessage[ -]digest authentication (?:is )?enabled\b|\bauthentication type\s*:?\s*(?:md5|message digest)\b',info):
+            return pending('MD5 не подтверждён выводом FRR. Покажите режим аутентификации на интерфейсе и соседство Full.')
+        return Result('ok','FRR сообщает об аутентификации Message Digest на интерфейсе.')
+    info=output('vtysh','-c','show ip ospf neighbor')
+    if not re.search(r'(?im)\bFull\s*(?:/|\s|$)',info):
+        return Result('fail','Не найдено соседство OSPF в состоянии Full.')
+    if area0:
+        if not re.search(r'(?im)\bArea\s+(?:0\.0\.0\.0|0)\b',output('vtysh','-c','show ip ospf interface')):
+            return pending('Соседство Full обнаружено, область 0 по выводу FRR не подтверждена.')
+    if routes:
+        table=output('vtysh','-c','show ip route ospf')
+        if not re.search(r'(?m)^\s*O(?:[>*]+|\s)+(?:IA\s+|E[12]\s+|N[12]\s+)?\d',table):
+            return Result('fail','Соседство Full есть, но маршруты OSPF не найдены в выводе FRR.')
+    return Result('ok','Есть соседство Full' + (' и маршруты OSPF' if routes else '') + (' в области 0' if area0 else '') + '.')
+
+
+def probe_tunnel(ctx,kind,address='',prefix=0,peer='',dest=''):
+    links=as_json(output('ip','-j','-details','address','show'))
+    candidates=[]
+    for link in links:
+        li=link.get('linkinfo',{})
+        if li.get('info_kind') not in ({'gre'} if kind=='gre' else {'ipip','ip6tnl'}): continue
+        if 'UP' not in link.get('flags',[]): continue
+        data=li.get('info_data',{})
+        remote=data.get('remote','');local=data.get('local','')
+        if kind=='ipip' and li.get('info_kind')!='ipip': continue
+        if not remote or remote in ('0.0.0.0','::','any'): continue
+        if peer and remote!=addr(peer): continue
+        if address and not any(a.get('local')==addr(address) and (not prefix or a.get('prefixlen')==prefix) for a in link.get('addr_info',())): continue
+        candidates.append((link.get('ifname'),remote))
+    if not candidates:
+        return Result('fail',f'Нет активного туннеля {kind.upper()} с требуемыми адресами.')
+    if dest:
+        target=resolve(dest)[0]
+        paths=as_json(output('ip','-j','route','get',target))
+        candidates=[(dev,remote) for dev,remote in candidates if any(r.get('dev')==dev for r in paths)]
+        if not candidates:
+            return Result('fail',f'Маршрут к {target} не проходит через указанный тип туннеля.')
+    return Result('ok',f'Интерфейс {candidates[0][0]} ({kind.upper()}), внешний адрес соседа {candidates[0][1]}' + (', маршрут идёт через туннель.' if dest else '.'))
+
+
+def probe_ipsec(ctx):
+    candidates=(('swanctl',('--list-sas',)),('ipsec',('statusall',)))
+    had_data=False
+    for name,args in candidates:
+        if not binary(name): continue
+        p=call(name,*args)
+        if p.returncode: continue
+        had_data=True
+        if re.search(r'\bESTABLISHED\b',p.stdout) and re.search(r'\bINSTALLED\b',p.stdout) and re.search(r'\bTUNNEL\b',p.stdout,re.I):
+            return Result('ok','strongSwan показывает действующие IKE SA и туннельную CHILD SA.')
+    return Result('fail','strongSwan не показывает действующий туннель.') if had_data else pending('Не получен статус strongSwan; проверьте права на чтение SA.')
+
+
+def probe_sshd(ctx,case,user='',client_addr='',local_port=22):
+    arguments=['-T']
+    if client_addr:
+        a=addr(client_addr)
+        if not re.fullmatch(r'[A-Za-z0-9._-]+',user): raise Pending('Нужно локальное имя SSH-пользователя')
+        arguments+=['-C',f'user={user},host={a},addr={a},lport={portnum(local_port)}']
+    config=output('sshd',*arguments,note='sshd -T недоступен. Запустите проверку на SSH-сервере с правами чтения его настроек.')
+    vals={}
+    for line in config.splitlines():
+        words=line.split(maxsplit=1)
+        if len(words)==2: vals.setdefault(words[0].lower(),[]).append(words[1])
+    first=lambda key: vals.get(key,[''])[0]
+    if case=='keys':
+        ok=first('pubkeyauthentication')=='yes' and first('permitrootlogin') in ('no','prohibit-password','without-password','forced-commands-only')
+        return result(ok,'В итоговых настройках разрешены ключи, парольный вход root запрещён.','Итоговые параметры PubkeyAuthentication и PermitRootLogin не подтверждают условие.')
+    if case=='netuser':
+        allowed=' '.join(vals.get('allowusers',[])).split()
+        if not allowed or any(x.split('@',1)[0]!='netuser' for x in allowed):
+            return pending('AllowUsers не подтверждает вход только netuser. Если используются группы или Match, покажите рабочее правило и отказ другому пользователю.')
+        b=first('banner')
+        valid=bool(b and b!='none' and Path(b).is_file() and Path(b).stat().st_size>0)
+        return result(first('maxauthtries')=='2' and valid,'AllowUsers допускает netuser, MaxAuthTries=2, файл баннера непустой.','Ожидались две попытки и непустой файл баннера.')
+    raise ValueError('Неизвестный режим SSH')
+
+
+def probe_fail2ban(ctx,jail='',tries=0,seconds=0):
+    main=output('fail2ban-client','status',note='Статус Fail2ban недоступен; проверьте службу и права на её сокет')
+    m=re.search(r'(?im)Jail list:\s*([^\n]*)',main)
+    names=[v.strip() for v in m[1].split(',') if v.strip()] if m else []
+    if not jail:
+        ssh=[v for v in names if re.search(r'ssh',v,re.I)]
+        jail=ssh[0] if len(ssh)==1 else ''
+    if not jail:
+        return pending('Не определена активная jail для SSH; укажите её имя (--set jail=…).')
+    if not re.fullmatch(r'[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,80}',jail): raise Pending('Некорректное имя jail')
+    if jail not in names:
+        return Result('fail',f'Jail {jail} не активна.')
+    settings={}
+    for key in ('maxretry','bantime'):
+        val=output('fail2ban-client','get',jail,key).strip()
+        if not re.fullmatch(r'-?\d+',val): raise Pending(f'Не удалось прочитать действующий параметр {key}.')
+        settings[key]=int(val)
+    info=f'{jail}: maxretry={settings["maxretry"]}, bantime={settings["bantime"]} с.'
+    if (tries and settings['maxretry']!=tries) or (seconds and settings['bantime']!=seconds):
+        return Result('fail',info+' Значения не совпадают с билетом.')
+    if settings['maxretry']<=0 or settings['bantime']<=0: return pending(info+' Покажите временную блокировку по билету.')
+    return Result('ok',info+' Срабатывание проверяется демонстрацией.')
+
+
+def probe_ovs(ctx, management=False):
+    raw=as_json(output('ovs-vsctl','--timeout=3','--format=json','--columns=name,tag,trunks,vlan_mode','list','Port',note='Не удалось прочитать рабочие порты Open vSwitch'))
+    def unwrap(x):
+        return x[1] if isinstance(x,list) and len(x)==2 and x[0]=='set' else [x]
+    rows=[dict(zip(raw.get('headings',[]),line)) for line in raw.get('data',[])]
+    tags={tag for r in rows for tag in unwrap(r.get('tag')) if isinstance(tag,int)}
+    need={999} if management else {100,200}
+    if not need.issubset(tags):
+        if management:
+            return pending('Не найден порт с tag=999. Покажите интерфейс управления VLAN 999, если он организован иначе.')
+        return Result('fail','В OVS не найдены access-порты с тегами VLAN 100 и 200.')
+    if not management:
+        trunks=[]
+        for r in rows:
+            mode=unwrap(r.get('vlan_mode',[])); tr=unwrap(r.get('trunks',[]))
+            if ('trunk' in mode or 'native-tagged' in mode or not mode and not unwrap(r.get('tag',[]))) and (not tr or {100,200}.issubset(tr)):
+                trunks.append(r.get('name'))
+        if not trunks: return pending('Теги 100 и 200 найдены; trunk к маршрутизатору покажите отдельно.')
+    return Result('ok','В рабочих портах OVS найдены VLAN '+', '.join(map(str,sorted(need)))+'.')
+
+
+def mount(path):
+    p=Path(path).expanduser().resolve()
+    if not p.exists(): raise Pending('Указанный каталог не найден.')
+    j=as_json(output('findmnt','--json','--target',str(p),'--output','TARGET,SOURCE,FSTYPE,OPTIONS'))
+    if not j.get('filesystems'): raise Pending('Не определена файловая система каталога.')
+    return p,j['filesystems'][0]
+
+
+def probe_file(ctx,path,kind='file',marker=''):
+    p=Path(path).expanduser()
+    if kind=='dir' or kind=='dir_or_file' and p.is_dir():
+        try: ok=p.is_dir() and any(p.iterdir())
+        except PermissionError: return pending('Каталог есть, но нет прав на просмотр.')
+        return result(ok,'Каталог доступен, внутри есть данные.','Каталог отсутствует или пуст.')
+    if not p.is_file() or p.stat().st_size==0:
+        return Result('fail','Указанный файл не найден или пуст.')
+    if kind in ('pdf','pcap'):
+        with p.open('rb') as f: header=f.read(32)
+        if kind=='pdf':
+            ok=header.startswith(b'%PDF-') and p.stat().st_size>128
+        else:
+            good={b'\xd4\xc3\xb2\xa1',b'\xa1\xb2\xc3\xd4',b'\x4d\x3c\xb2\xa1',b'\xa1\xb2\x3c\x4d',b'\x0a\x0d\x0d\x0a'}
+            ok=header[:4] in good and p.stat().st_size>44
+        return result(ok,f'Найден непустой файл с заголовком {kind.upper()} ({p.stat().st_size} байт).',f'Файл не похож на {kind.upper()}.')
+    if marker:
+        v=read_text(p,1_000_000,tail=True)
+        if marker.casefold() not in v.casefold(): return Result('fail','Контрольный текст в указанном файле не найден.')
+    return Result('ok',f'Файл доступен: {p.stat().st_size} байт; изменён {datetime.fromtimestamp(p.stat().st_mtime).astimezone().isoformat(timespec="seconds")}.')
+
+
+def probe_filepair(ctx,first,second):
+    a,b=(Path(p).expanduser().resolve() for p in (first,second))
+    if not a.is_file() or not b.is_file(): return Result('fail','Один из сравниваемых файлов не найден.')
+    if a.samefile(b): return Result('fail','Указан один и тот же файл, нужна отдельная копия.')
+    if a.stat().st_size>64*1024**2 or b.stat().st_size>64*1024**2:
+        raise Pending('Выберите два небольших контрольных файла (до 64 МБ).')
+    def digest(p):
+        h=hashlib.sha256()
+        with p.open('rb') as f:
+            for i,chunk in enumerate(iter(lambda:f.read(1024**2),b'')):
+                if i>=64: raise Pending('Файл вырос во время сравнения; выберите небольшой контрольный файл.')
+                h.update(chunk)
+        return h.digest()
+    return result(digest(a)==digest(b),'Два отдельных файла одинаковы по SHA-256.','Содержимое контрольных файлов отличается.')
+
+
+def probe_current_disk(ctx,path):
+    p,m=mount(path); actual=m.get('source',''); root=mount('/')[1].get('source','')
+    if actual.startswith('/dev/loop') and actual!=root:
+        return Result('fail','Каталог находится на файловой системе файла-образа (loop).')
+    if p.stat().st_dev==Path('/').stat().st_dev:
+        return Result('ok','Каталог расположен на той же файловой системе, что и /, а не на дополнительном диске.')
+    if actual.startswith('/dev/') and root.startswith('/dev/'):
+        def disks(src):
+            src=src.split('[',1)[0]
+            j=as_json(output('lsblk','-s','-J','-p','-o','NAME,TYPE','--',src))
+            def collect(nodes):
+                for n in nodes:
+                    if n.get('type')=='disk': yield n['name']
+                    yield from collect(n.get('children',[]))
+            return set(collect(j.get('blockdevices',[])))
+        a,b=disks(actual),disks(root)
+        if a and a==b:
+            return Result('ok','По дереву блочных устройств каталог и система используют один диск.')
+    return pending(f'{m.get("target")}: {m.get("fstype")}. Покажите, что это исходный диск, раздел для билета не создавался.')
+
+
+def probe_quota(ctx,path,who,scope='user'):
+    p,m=mount(path); target=m['target']; kind=m.get('fstype')
+    who=account(who)
+    if not re.fullmatch(r'[\w.][\w.-]{0,63}',who) or scope not in ('user','group'):
+        raise Pending('Укажите локальное имя и тип квоты: user или group.')
+    reports=[]
+    if binary('quota'):
+        q=call('quota','-w','-f',target,'-u' if scope=='user' else '-g',who)
+        # quota может вернуть 1 при превышении квоты.
+        if q.returncode in (0,1): reports.append(q.stdout)
+    if kind=='xfs' and binary('xfs_quota'):
+        x=call('xfs_quota','-x','-c',f'quota -b -{"u" if scope=="user" else "g"} {who}',target)
+        if x.returncode==0: reports.append(x.stdout)
+    for line in '\n'.join(reports).splitlines():
+        fields=line.split()
+        if len(fields)>=4 and all(re.fullmatch(r'\d+\*?',x) for x in fields[1:4]):
+            use,soft,hard=(int(v.rstrip('*')) for v in fields[1:4])
+            if soft or hard:
+                return result(0<soft<hard,f'{target}: занято {use}, мягкий лимит {soft}, жёсткий {hard} (единицы утилиты квот).','Не подтверждены оба лимита: требуется 0 < мягкий < жёсткий.')
+    return pending('Лимиты для указанного пользователя/группы и точки монтирования не прочитаны. Покажите отчёт действующей квоты.')
+
+
+def probe_acl(ctx,path,default=True):
+    data=output('getfacl','-c','-p','--',str(Path(path).expanduser()))
+    named=bool(re.search(r'(?m)^user:[^:]+:[rwx-]{3}',data)) and bool(re.search(r'(?m)^group:[^:]+:[rwx-]{3}',data))
+    inherited=bool(re.search(r'(?m)^default:(?:user|group):[^:]+:[rwx-]{3}',data))
+    mask='mask::' in data
+    ok=named and mask and (inherited or not default)
+    return result(ok,'В ACL найдены именованные пользователь и группа, маска и ACL по умолчанию.','Именованные записи, маска или наследуемая ACL не подтверждены.')
+
+
+def probe_identity(ctx,user,group='',uid='',gid='',nologin=False,session=False):
+    user=account(user)
+    p=call('getent','passwd',user)
+    row=p.stdout.strip().split(':')
+    if p.returncode or len(row)!=7: return Result('fail','Указанная учётная запись не разрешается в NSS на этом узле.')
+    if uid and str(uid)!=row[2]: return Result('fail',f'UID {row[2]} не совпадает с исходным UID {uid}.')
+    if gid and str(gid)!=row[3]: return Result('fail',f'GID {row[3]} не совпадает с исходным GID {gid}.')
+    if group:
+        g=call('getent','group',account(group))
+        gfields=g.stdout.strip().split(':')
+        if g.returncode or len(gfields)<3: return pending('Группа не разрешилась в NSS; проверьте способ записи доменного имени.')
+        ids=output('id','-G','--',user).split()
+        if gfields[2] not in ids: return Result('fail','Пользователь не входит в указанную группу по данным NSS.')
+    if nologin and Path(row[6]).name not in ('nologin','false'):
+        return pending('Оболочка пользователя допускает интерактивный запуск; если вход закрыт иным способом, покажите отказ.')
+    if session:
+        if str(os.getuid())!=row[2] or not Path(row[5]).is_dir() or not os.access(row[5],os.R_OK|os.X_OK):
+            return pending('Запустите проверку в обычной сессии именно проверяемого пользователя и откройте его домашний каталог.')
+    return Result('ok',f'Учётная запись найдена: UID {row[2]}, GID {row[3]}' + (', группа подтверждена' if group else '') + (', проверен каталог пользователя текущего сеанса' if session else '') + (', оболочка неинтерактивная' if nologin else '') + '.')
+
+
+def probe_access(ctx,path,write=True):
+    p=Path(path).expanduser()
+    if os.getuid()==0:
+        return pending('Проверку доступа запустите в сеансе обычного пользователя; права root её искажают.')
+    flags=os.R_OK | (os.W_OK if write else 0) | (os.X_OK if p.is_dir() else 0)
+    return result(p.exists() and os.access(p,flags),'Текущий пользователь имеет нужные права доступа по данным ОС.','Текущему пользователю не хватает прав на указанный путь.')
+
+
+def probe_nfs(ctx,path,export='/srv/shared',auto=False):
+    p,m=mount(path)
+    if not str(m.get('fstype','')).startswith('nfs'):
+        return Result('fail','Указанный путь сейчас не относится к смонтированному ресурсу NFS.')
+    share=str(m.get('source',''))
+    if export and not share.endswith(':'+export): return Result('fail',f'Смонтирован другой каталог; ожидается экспорт {export}.')
+    if auto:
+        f=call('findmnt','--fstab','--json','--output','TARGET,SOURCE,FSTYPE,OPTIONS')
+        if not f.returncode:
+            entries=as_json(f.stdout).get('filesystems',[])
+            if any(e.get('target')==m['target'] and str(e.get('fstype','')).startswith('nfs') and ('noauto' not in str(e.get('options','')).split(',') or 'x-systemd.automount' in str(e.get('options','')).split(',')) for e in entries):
+                return Result('ok','Активный NFS-ресурс настроен для автоматического монтирования в fstab.')
+        if binary('systemd-escape'):
+            unit=output('systemd-escape','--path','--suffix=automount','--',m['target']).strip()
+            if active_unit(unit): return Result('ok',f'Активен systemd automount для {m["target"]}.')
+        v=call('findmnt','-r','-n','-t','autofs','-o','TARGET')
+        targets=[x.strip() for x in v.stdout.splitlines()]
+        if any(m['target']==x or m['target'].startswith(x.rstrip('/')+'/') for x in targets if x):
+            return Result('ok','Активный NFS-ресурс расположен под точкой автомонтирования autofs.')
+        return pending('NFS смонтирован, но способ автоподключения не определён. Покажите автоматическое монтирование.')
+    return Result('ok',f'Смонтирован NFS-ресурс {clean(share)}.')
+
+
+def probe_export(ctx,path):
+    data=output('exportfs','-s',note='Не удалось прочитать список активных экспортов NFS')
+    ok=any(row.split() and row.split()[0]==path for row in data.splitlines())
+    return result(ok,f'Экспорт {path} активен.',f'Экспорт {path} в рабочем списке не найден.')
+
+
+def probe_ldap(ctx,host,base,port=389, replica='', changed_dn=''):
+    for name in (base,changed_dn):
+        if name and (not re.fullmatch(r'[\w=,.@+ -]{2,400}',name) or '=' not in name):
+            raise Pending('Укажите DN каталога/записи (например, dc=college,dc=test)')
+    def search(server,dn,scope):
+        endpoint='ldap://'+hostport(resolve(server)[0],portnum(port))
+        return output('ldapsearch','-x','-LLL','-H',endpoint,'-o','ldif-wrap=no','-l','4','-z','120','-b',dn,'-s',scope,'(objectClass=*)','dn','objectClass','ou',timeout=6.0,note='LDAP не даёт выполнить поиск без учётных данных. Покажите поиск под учебным пользователем.')
+    if replica:
+        if not changed_dn: raise Pending('Нужен DN добавленной или изменённой записи.')
+        if resolve(host)[0]==resolve(replica)[0]: raise Pending('Укажите два разных узла.')
+        a,b=(re.search(r'(?im)^dn:{1,2}\s+(.+)$',search(s,changed_dn,'base')) for s in (host,replica))
+        return result(bool(a and b and a[1].casefold()==b[1].casefold()),'Контрольная запись найдена на обоих узлах. Передачу изменения и режим только чтения покажите отдельно.','Контрольную запись не удалось сопоставить между LDAP-узлами.')
+    data=search(host,base,'sub')
+    entries=[x for x in re.split(r'\n\s*\n',data) if re.search(r'(?m)^dn:',x)]
+    users=sum(bool(re.search(r'(?im)^objectClass:\s*(?:inetOrgPerson|posixAccount|user|organizationalPerson)\s*$',x)) for x in entries)
+    groups=sum(bool(re.search(r'(?im)^objectClass:\s*(?:posixGroup|groupOfNames|groupOfUniqueNames|group)\s*$',x)) for x in entries)
+    ous={m.casefold() for m in re.findall(r'(?im)^ou:\s*([^\n]+)',data)}
+    return result(users>=2 and groups>=1 and {'students','staff'}<=ous,f'LDAP: найдены students и staff, пользователей {users}, групп {groups}.',f'LDAP: в доступном поиске найдено пользователей {users}, групп {groups}. Проверьте два подразделения и права поиска.')
+
+
+def probe_domain_group(ctx,group,csv_path='',column='',allow_empty=False):
+    members=output('samba-tool','group','listmembers',account(group),note='Членство в группе Samba AD недоступно. Запустите на контроллере с правами чтения.')
+    s={r.strip().casefold() for r in members.splitlines() if r.strip()}
+    if not csv_path:
+        return result(allow_empty or bool(s),f'Группа {group} существует; участников в выводе: {len(s)}.','Группа не содержит видимых участников.')
+    txt=read_text(csv_path,2_000_000).lstrip('\ufeff')
+    try: dialect=csv.Sniffer().sniff(txt[:4096],delimiters=',;\t')
+    except csv.Error: dialect=csv.excel
+    reader=csv.DictReader(txt.splitlines(),dialect=dialect)
+    choices={k.strip().casefold():k for k in reader.fieldnames or [] if k}
+    key=choices.get(column.casefold()) if column else next((choices[k] for k in ('username','samaccountname','user','login','логин') if k in choices),None)
+    if not key: return pending('Не удалось определить колонку с логинами. Укажите её через --set csv_login_column=ИмяКолонки.')
+    logins={r[key].strip().casefold() for r in reader if r.get(key) and r[key].strip()}
+    if not logins: return pending('В CSV не найдено ни одного логина в указанной колонке.')
+    found=logins&s
+    return result(logins<=s,f'Все логины из CSV входят в {group}: {len(found)} из {len(logins)}.',f'В {group} найдено {len(found)} из {len(logins)} логинов CSV.')
+
+
+def probe_samba_ou(ctx,expected='students'):
+    data=output('samba-tool','ou','list',note='Не получен список подразделений Samba AD')
+    ok=bool(re.search(r'(?im)^\s*OU='+re.escape(expected)+r'(,|\s*$)',data))
+    return result(ok,f'Подразделение {expected} найдено.',f'Подразделение {expected} не найдено.')
+
+
+def identifier(s):
+    if not s or len(s)>64 or any(ord(c)<32 for c in s): raise Pending('Недопустимое имя базы или таблицы')
+    return '`'+s.replace('`','``')+'`'
+
+
+def sql_value(s):
+    return 'CONVERT(0x'+s.encode('utf-8').hex()+' USING utf8mb4)' if s else "''"
+
+
+def database_query(sql, sock):
+    args=['--no-defaults','--protocol=socket','--connect-timeout=3','--batch','--skip-column-names','--default-character-set=utf8mb4']
+    if sock: args.append('--socket='+str(Path(sock).expanduser().resolve()))
+    return output(('mariadb','mysql'),*args,'--execute',sql,timeout=6.0,note='Локальный SQL недоступен через сокет без пароля. Покажите запросы из учётной записи, которой разрешено чтение.')
+
+
+def probe_db(ctx, db='', sock='', check='exists', marker=''):
+    if not db:
+        d=database_query("SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME NOT IN ('mysql','information_schema','performance_schema','sys');",sock).splitlines()
+        if len(d)!=1: return pending('Укажите имя учебной базы (--set db=…). Автоматический выбор возможен при единственной пользовательской БД.')
+        db=d[0]
+    sql=sql_value(db); identifier(db)
+    n=database_query(f'SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME={sql}',sock).strip()
+    if n!='1': return Result('fail','Указанная база не найдена в доступном списке MariaDB.')
+    if check=='exists': return Result('ok',f'Учебная база {clean(db)} существует.')
+    tables=database_query(f"SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA={sql} AND TABLE_TYPE='BASE TABLE' ORDER BY TABLE_NAME;",sock).splitlines()
+    if check=='tables': return result(bool(tables),f'В базе {clean(db)} есть {len(tables)} таблиц.','База создана, но таблицы приложения не найдены.')
+    if check=='fk':
+        n=database_query(f'SELECT COUNT(*) FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA={sql} AND REFERENCED_TABLE_SCHEMA={sql} AND TABLE_NAME <> REFERENCED_TABLE_NAME;',sock).strip()
+        return Result('ok','В базе есть внешний ключ между разными таблицами.') if n.isdigit() and int(n)>0 else pending('Внешний ключ между таблицами не найден. Если связь задана логически, покажите связанные записи.')
+    if len(tables)!=2: return Result('fail',f'В учебной базе {len(tables)} основных таблиц; требуются две.')
+    sizes=[]
+    for t in tables:
+        v=database_query(f'SELECT COUNT(*) FROM (SELECT 1 FROM {identifier(db)}.{identifier(t)} LIMIT 3) AS sample;',sock).strip()
+        if not v.isdigit(): return pending('Не удалось посчитать записи в обеих таблицах.')
+        sizes.append(int(v))
+    if sizes!=[2,2]:
+        return Result('fail','В таблицах '+', '.join(str(x) if x<3 else '3 или больше' for x in sizes)+' записей, нужно 2 и 2.')
+    if not marker: return Result('ok','Ровно две таблицы, по две записи в каждой.')
+    found=False
+    for t in tables:
+        cols=database_query(f"SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA={sql} AND TABLE_NAME={sql_value(t)} AND DATA_TYPE IN ('char','varchar','tinytext','text','mediumtext','longtext','enum','set');",sock).splitlines()
+        if cols:
+            expr=' OR '.join(f'LOCATE(LOWER({sql_value(marker)}),LOWER(CONVERT({identifier(c)} USING utf8mb4)))>0' for c in cols)
+            v=database_query(f'SELECT EXISTS(SELECT 1 FROM {identifier(db)}.{identifier(t)} WHERE {expr});',sock).strip()
+            found|=(v=='1')
+    return result(found,'Две таблицы по две записи, в текстовой записи найдена фамилия.','Две таблицы по две записи есть, но указанная фамилия в текстовых полях не найдена.')
+
+
+# Метки Compose: docs.docker.com/reference/compose-file/container-spec/
+
+def docker_args(engine):
+    if engine!='docker': return []
+    rootless=Path(f'/run/user/{os.getuid()}/docker.sock')
+    sock=rootless if rootless.is_socket() else Path('/var/run/docker.sock')
+    return ['--host','unix://'+str(sock)]
+
+
+def containers(ctx, compose, engine):
+    key=('containers',compose,engine)
+    if key in ctx.cache: return ctx.cache[key]
+    da=docker_args(engine)
+    args=['ps','--quiet','--no-trunc']
+    if compose: args+=['--filter','label=com.docker.compose.project']
+    ids=output(engine,*da,*args,note=f'Нет доступа к локальному {engine}; запустите от пользователя, которому доступен контейнерный движок.').split()
+    if len(ids)>60: raise Pending('Слишком много контейнеров для учебного узла. Покажите нужный проект в его окружении.')
+    if any(not re.fullmatch(r'[a-f0-9]{12,64}',i) for i in ids): raise Pending('Не удалось разобрать список контейнеров.')
+    columns=['.State.Running','.Image','.Config.Image','.NetworkSettings.Ports','.Mounts']
+    if compose: columns += ['(index .Config.Labels "com.docker.compose.project")',
+                            '(index .Config.Labels "com.docker.compose.service")']
+    fmt='\t'.join('{{json '+col+'}}' for col in columns)
+    data=[]
+    if ids:
+        for line in output(engine,*da,'inspect','--type','container','--format',fmt,*ids).splitlines():
+            fields=[as_json(col) for col in line.split('\t')]
+            if len(fields)!=len(columns): raise Pending('Не удалось прочитать параметры локальных контейнеров.')
+            running,image_id,image,ports,mounts=fields[:5]
+            labels=dict(zip(('com.docker.compose.project','com.docker.compose.service'),fields[5:]))
+            data.append({'State':{'Running':running},'Image':image_id,'Config':{'Image':image,'Labels':labels},
+                         'NetworkSettings':{'Ports':ports},'Mounts':mounts})
+    ctx.cache[key]=[d for d in data if d.get('State',{}).get('Running')]
+    return ctx.cache[key]
+
+
+def probe_compose(ctx,project='',mode='single',db_service='',web_service='',db_dir='/var/lib/mysql',port=0):
+    if mode=='single':
+        c=call('docker',*docker_args('docker'),'compose','version')
+        if c.returncode and (not binary('docker-compose') or call('docker-compose','--version').returncode):
+            return Result('fail','Docker Compose не доступен ни как плагин, ни как отдельная утилита.')
+    data=containers(ctx,True,'docker')
+    label=lambda d,k:(d.get('Config',{}).get('Labels') or {}).get('com.docker.compose.'+k,'')
+    names=sorted({label(d,'project') for d in data if label(d,'project')})
+    if not project and len(names)==1: project=names[0]
+    if not project and len(names)>1:
+        return pending('Найдено несколько проектов Compose: '+clean(', '.join(names))+'. Укажите --set project=имя.')
+    items=[d for d in data if project and label(d,'project')==project]
+    if not items: return Result('fail','Запущенные контейнеры указанного проекта Compose не найдены.')
+    if mode=='single': return Result('ok',f'Compose доступен; проект {clean(project)}: запущено контейнеров {len(items)}.')
+    db_items=[d for d in items if (label(d,'service')==db_service if db_service else 'mariadb' in d.get('Config',{}).get('Image','').casefold())]
+    def publishes(d):
+        return any(isinstance(v,list) and any(str(x.get('HostPort'))==str(port) for x in v) for v in (d.get('NetworkSettings',{}).get('Ports') or {}).values())
+    if mode=='publish':
+        port=portnum(port)
+        return result(any(publishes(d) for d in items),f'В проекте {project} опубликован порт {port}.','В выбранном проекте не обнаружена публикация указанного порта.')
+    web=[d for d in items if d not in db_items and (not web_service or label(d,'service')==web_service)]
+    if len(db_items)!=1:
+        return pending('Не удалось однозначно определить MariaDB. Для своего образа укажите имя сервиса (--set db_service=…).')
+    if not web: return Result('fail','В том же проекте не найден второй работающий сервис приложения.')
+    if mode=='pair':
+        return Result('ok',f'В Compose-проекте {project} работают сервис MariaDB и второй сервис. Проверка записи в БД выполняется через приложение.')
+    if mode=='persist':
+        mounts=db_items[0].get('Mounts') or []
+        ok=any(m.get('Destination')==db_dir and m.get('Type') in ('volume','bind') and m.get('RW') is True for m in mounts)
+        return result(ok,'Каталог данных MariaDB подключён к постоянному volume или bind mount.','Для каталога данных MariaDB постоянное хранилище не найдено.')
+    raise ValueError('Неизвестный режим Compose')
+
+
+def probe_container(ctx,port=0,digest=''):
+    for engine in ('docker','podman'):
+        if not binary(engine): continue
+        try: data=containers(ctx,False,engine)
+        except Pending: continue
+        for d in data:
+            state=d.get('NetworkSettings',{}).get('Ports') or {}
+            allowed=not port or any(str(x.get('HostPort'))==str(portnum(port)) for v in state.values() if isinstance(v,list) for x in v)
+            image=str(d.get('Image',''))
+            if allowed and (not digest or image.removeprefix('sha256:')==digest.removeprefix('sha256:')):
+                return Result('ok',f'{engine}: контейнер работает' + (f', опубликован {port}' if port else '') + (f'; ID образа {clean(image)}.' if image else '.'))
+    return pending('Не подтверждён запущенный контейнер с указанными параметрами. Проверьте, от какого пользователя запущен движок.')
+
+def probe_docx(ctx):
+    if os.getuid()==0:
+        return pending('Значение по умолчанию нужно смотреть в графическом сеансе обычного пользователя.')
+    if binary('xdg-mime'):
+        p=call('xdg-mime','query','default',DOCX_MIME)
+        link=p.stdout.strip().splitlines()[-1] if p.stdout.strip() else ''
+    elif binary('gio'):
+        p=call('gio','mime',DOCX_MIME)
+        m=re.search(r'(?im)^Default application[^:]*:\s*(.+)',p.stdout)
+        link=m[1].strip() if m else ''
+    else:
+        return pending('Нет xdg-mime или gio. Покажите открытие DOCX из файлового менеджера.')
+    if 'libreoffice' in link.casefold() and 'writer' in link.casefold():
+        return Result('ok',f'Для DOCX у текущего пользователя выбран Writer ({clean(link)}).')
+    if not link:
+        return pending('Не определена ассоциация DOCX. Запустите в сеансе пользователя или покажите открытие файла из менеджера.')
+    return Result('fail','DOCX открывается не через профиль Writer: '+clean(link)+'.')
+
+
+def probe_profile(ctx,application,path='',host='',port=0,user=''):
+    if os.getuid()==0 and not path:
+        return pending('Укажите файл профиля или запустите в сеансе обычного пользователя.')
+    home=Path.home()
+    if path:
+        paths=[Path(path).expanduser()]
+    elif application=='remmina':
+        xdg=Path(os.environ.get('XDG_DATA_HOME',str(home/'.local/share')))
+        paths=[]
+        for parent in (xdg/'remmina',home/'.remmina',home/'.var/app/org.remmina.Remmina/data/remmina'):
+            if parent.is_dir(): paths+=list(parent.glob('*.remmina'))[:50]
+    else:
+        xdg=Path(os.environ.get('XDG_CONFIG_HOME',str(home/'.config')))
+        paths=[xdg/'filezilla/sitemanager.xml',home/'.filezilla/sitemanager.xml']
+    if not host:
+        expected=None
+    else:
+        expected=set(resolve(host))
+    read_any=False
+    def host_matches(value):
+        if expected is None: return bool(value)
+        if value.strip('[]').casefold()==host.strip('[]').casefold(): return True
+        try: return str(ipaddress.ip_address(value.strip('[]'))) in expected
+        except ValueError: return False
+    for p in paths:
+        if not p.is_file(): continue
+        data=read_text(p,750_000);read_any=True
+        if application=='remmina':
+            c=configparser.ConfigParser(interpolation=None,strict=False)
+            try: c.read_string(data)
+            except configparser.Error: continue
+            if not c.has_section('remmina'): continue
+            c=c['remmina']; server=c.get('server','')
+            try:
+                u=urlsplit('//'+server); h=u.hostname or ''; pr=u.port or 3389
+            except ValueError: continue
+            if c.get('protocol','').casefold()=='rdp' and host_matches(h) and (not port or pr==portnum(port)):
+                return Result('ok','Найден сохранённый RDP-профиль для указанного узла.')
+        else:
+            try: root=ElementTree.fromstring(data)
+            except ElementTree.ParseError: continue
+            if any(row.findtext('Protocol')=='1' and host_matches(row.findtext('Host','')) and (not port or row.findtext('Port')==str(port)) and (not user or row.findtext('User')==user) for row in root.iter('Server')):
+                return Result('ok','В менеджере сайтов FileZilla найден подходящий профиль SFTP.')
+    return pending('Подходящий сохранённый профиль не распознан. Покажите его в интерфейсе.' if read_any else 'Файл сохранённого профиля не найден; укажите свой путь или покажите профиль.')
+
+
+def probe_apparmor(ctx,profile='nginx',enforce=False):
+    f=Path('/sys/kernel/security/apparmor/profiles')
+    try:
+        lines=read_text(f,2_000_000).splitlines()
+    except (OSError,Pending):
+        if not binary('aa-status'): return pending('Список действующих профилей AppArmor недоступен.')
+        data=output('aa-status','--json',note='Для просмотра действующих профилей AppArmor нужны права на securityfs')
+        profiles=as_json(data).get('profiles',{})
+        lines=[f'{name} ({mode})' for name,mode in profiles.items()]
+    items=[s for s in lines if s.startswith(profile+' (') or s.startswith('/usr/sbin/'+profile+' (')]
+    if enforce:
+        if not any(s.endswith(' (enforce)') for s in items):
+            return Result('fail','Указанный профиль не найден в режиме enforce.')
+        attached=False; visible_any=False
+        for pid in Path('/proc').iterdir():
+            if not pid.name.isdigit(): continue
+            try:
+                if (pid/'comm').read_text(errors='replace').strip()!='nginx': continue
+                label=(pid/'attr/current').read_text(errors='replace').strip();visible_any=True
+            except OSError: continue
+            if label in items and label.endswith(' (enforce)'): attached=True
+        if not attached:
+            return pending('Профиль enforce загружен, но его применение к процессу Nginx '+('не подтверждено.' if visible_any else 'не видно с текущими правами.'))
+        return Result('ok','Профиль enforce применяется к работающему процессу Nginx.')
+    return result(bool(items),'Профиль присутствует среди загруженных профилей AppArmor.','Указанный профиль не найден среди действующих.')
+
+
+def probe_cups(ctx,queue='',default=False,virtual=False,remote=False):
+    if default or not queue:
+        p=call('lpstat','-d')
+        m=re.search(r'(?im)^system default destination:\s*(\S+)',p.stdout)
+        current=m[1] if m else ''
+        if default and (not current or queue and current!=queue):
+            return Result('fail','Указанная очередь не выбрана принтером по умолчанию у текущего пользователя.')
+        queue=queue or current
+    data=output('lpstat','-v',note='Не получен список очередей CUPS на этом узле')
+    d=dict(re.findall(r'(?im)^device for (.*?):\s*(\S+)',data))
+    def good(v):
+        return (not virtual or v.casefold().startswith(('cups-pdf:','pdf:'))) and (not remote or v.casefold().startswith(('ipp:','ipps:','http:','https:','implicitclass:','dnssd:')))
+    if queue:
+        if queue not in d or not good(d[queue]): return pending('Тип подключения указанной очереди не подтверждён; покажите параметры очереди CUPS.')
+        return Result('ok',f'В CUPS найдена очередь {clean(queue)}' + ('; она выбрана по умолчанию.' if default else '.'))
+    matches=[n for n,v in d.items() if good(v)]
+    return result(bool(matches),'В CUPS найдена подходящая очередь: '+clean(', '.join(matches))+'.','Подходящая очередь CUPS не найдена.')
+
+
+def dpkg_history():
+    base=Path('/var/log')
+    paths=[base/'dpkg.log', base/'dpkg.log.1'] + sorted(base.glob('dpkg.log.*.gz'))[:5]
+    entries=[]; readable=False
+    for p in paths:
+        if not p.is_file(): continue
+        try:
+            if p.suffix=='.gz':
+                with gzip.open(p,'rt',encoding='utf-8',errors='replace') as f: content=f.read(4_000_000)
+            else: content=read_text(p,4_000_000,tail=True)
+            readable=True
+        except (OSError,Pending): continue
+        for line in content.splitlines():
+            obj=line.split()
+            if len(obj)>=6 and re.fullmatch(r'\d{4}-\d{2}-\d{2}',obj[0]) and obj[2] in ('upgrade','install','remove','purge'):
+                entries.append((obj[0]+' '+obj[1],obj[2],obj[3],obj[4],obj[5]))
+    if not readable: raise Pending('История dpkg недоступна с текущими правами или отсутствует.')
+    return sorted(entries)
+
+
+def probe_pkg_history(ctx,pkg='',mode='upgrade'):
+    if pkg: pkg=approved_package(pkg)
+    key=('dpkg',)
+    if key not in ctx.cache: ctx.cache[key]=dpkg_history()
+    rows=[r for r in ctx.cache[key] if not pkg or r[2]==pkg or r[2].split(':',1)[0]==pkg]
+    if mode=='reinstalled':
+        last_remove=max((r for r in rows if r[1] in ('remove','purge')),default=None)
+        if last_remove:
+            found=next((r for r in reversed(rows) if r[1]=='install' and r[0]>=last_remove[0]),None)
+            if found and installed(pkg): return Result('ok',f'В истории есть удаление от {last_remove[0]} и последующая установка от {found[0]}.')
+        return pending('Удаление и повторная установка не подтверждены сохранёнными журналами dpkg.')
+    for r in reversed(rows):
+        if r[1]=='upgrade' and r[3] not in ('<none>','') and r[4] not in ('<none>','') and r[3]!=r[4]:
+            if not re.fullmatch(r'[0-9][A-Za-z0-9.+~:-]*',r[3]) or not re.fullmatch(r'[0-9][A-Za-z0-9.+~:-]*',r[4]): continue
+            if call('dpkg','--compare-versions',r[3],'lt',r[4]).returncode==0:
+                return Result('ok',f'В dpkg записано обновление {clean(r[2])}: {clean(r[3])} → {clean(r[4])}, {r[0]}. Дата относится к журналу, а не к текущему запуску проверки.')
+    return pending('В доступной истории dpkg нет перехода на более новую версию. Покажите старую и новую версии или другой журнал.')
+
+
+def clean_unit(name):
+    if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.@:-]{0,100}\.(?:timer|service)',name):
+        raise Pending('Укажите имя systemd unit, например dnsmasq-restart.timer')
+    return name
+
+
+def probe_schedule(ctx,action,when='daily',timer='',level='daily',match=''):
+    if action=='dnsmasq':
+        pattern=r'\b(?:systemctl\s+restart\s+dnsmasq(?:\.service)?|service\s+dnsmasq\s+restart)\b'
+    elif action=='rsnapshot':
+        pattern=r'\brsnapshot\b[^\n;&|]*\b'+re.escape(level)+r'\b'
+    else:
+        if not match: raise Pending('Укажите имя сценария или точное имя таймера.')
+        pattern=re.escape(Path(match).name)
+    all_text=[]
+    for p in [Path('/etc/crontab')] + list(Path('/etc/cron.d').glob('*'))[:80]:
+        if p.is_file():
+            try: all_text.append(read_text(p,200_000))
+            except (OSError,Pending): pass
+    if binary('crontab'):
+        r=call('crontab','-l')
+        if not r.returncode: all_text.append(r.stdout)
+    for data in all_text:
+        for line in data.splitlines():
+            line=line.split('#',1)[0].strip()
+            parts=line.split(maxsplit=5)
+            if not parts or not re.search(pattern,line): continue
+            if when=='08:00':
+                matched=len(parts)==6 and parts[0] in ('0','00') and parts[1] in ('8','08') and parts[2:5]==['*','*','*']
+            elif when=='daily':
+                matched=parts[0]=='@daily' or len(parts)==6 and parts[0].isdigit() and parts[1].isdigit() and parts[2:5]==['*','*','*']
+            else:
+                matched=bool(parts[0] in ('@hourly','@daily','@weekly') or len(parts)==6 and all(re.fullmatch(r'[0-9*,/-]+',v) for v in parts[:5]))
+            if matched:
+                if not (active_unit('cron.service') or active_unit('crond.service') or any(process_matches(n,a,('cron','crond')) for n,a in running_processes())):
+                    return pending('Задание cron найдено, но рабочая служба cron не подтверждена.')
+                return Result('ok',f'Действует cron; найдено подходящее расписание ({when}).')
+    if timer:
+        if not timer.endswith('.timer'): raise Pending('Укажите файл .timer, а не .service')
+        timer=clean_unit(timer)
+        if not active_unit(timer): return Result('fail','Указанный таймер systemd не активен.')
+        content=output('systemctl','cat',timer)
+        calendars=re.findall(r'(?m)^\s*OnCalendar\s*=\s*(\S[^\n]*)',content)
+        daily=any(re.fullmatch(r'\s*(?:\*-\*-\*\s+)?(?:[0-9]{1,2}:){1,2}[0-9]{2}\s*|\s*(?:daily|midnight)\s*',line) for line in calendars)
+        eight=any(re.fullmatch(r'\s*(?:\*-\*-\*\s+)?0?8:00(?::00)?\s*',line) for line in calendars)
+        if when=='08:00' and not eight or when=='daily' and not daily:
+            return pending('Таймер активен, но его календарь не подтверждает нужную периодичность. Покажите время следующего запуска.')
+        if when=='any' and not (calendars or re.search(r'(?m)^\s*On(?:UnitActive|UnitInactive)Sec\s*=',content)):
+            return pending('Таймер активен, но повторяемость не подтверждена.')
+        m=re.findall(r'(?m)^\s*Unit\s*=\s*(\S+\.service)\s*$',content)
+        service=clean_unit(m[-1] if m else timer[:-6]+'.service')
+        data=output('systemctl','show','-p','ExecStart','--value',service)
+        if re.search(pattern,data): return Result('ok',f'Действует таймер {timer} с подходящим расписанием и действием.')
+        return pending('Таймер активен; если действие вынесено в свой сценарий, покажите связь таймера с ним.')
+    return pending('Прямое задание cron не найдено. Для systemd укажите таймер; для собственного сценария покажите расписание и его результат.')
+
+
+def probe_rsnapshot(ctx,conf='/etc/rsnapshot.conf',level='daily',retention=False):
+    p=read_text(conf,300_000)
+    items={}; origin=False
+    for line in p.splitlines():
+        v=line.split('#',1)[0].split()
+        if len(v)<2: continue
+        if v[0] in ('snapshot_root','retain','interval','backup'):
+            items.setdefault(v[0],[]).append(v[1:])
+    if retention:
+        keep=any(x[:2]==[level,'7'] for z in ('retain','interval') for x in items.get(z,[]))
+        return result(keep,f'Для уровня {level} настроено семь поколений.','В конфигурации не найдено хранение семи поколений указанного уровня.')
+    root=any(x[0].rstrip('/')=='/var/backups/rsnapshot' for x in items.get('snapshot_root',[]))
+    origin=any(x[0].rstrip('/')=='/etc' for x in items.get('backup',[]))
+    if not root or not origin: return pending('В основном файле не найдены оба пути. Если используются include, покажите итоговую настройку и копию /etc.')
+    dst=Path('/var/backups/rsnapshot')
+    try: have=dst.is_dir() and any(p.is_dir() and re.fullmatch(r'[\w-]+\.\d+',p.name) for p in dst.iterdir())
+    except PermissionError: return pending('Пути настроены; каталог резервных копий недоступен с текущими правами.')
+    return result(have,'Настроено копирование /etc, в нужном каталоге есть поколения.','Пути настроены, но в каталоге не видно созданной копии.')
+
+
+def probe_atop(ctx,seconds=420):
+    for name,args in running_processes():
+        if process_matches(name,args,('atop',)) and '-w' in args:
+            values=[a for a in args[args.index('-w')+2:] if re.fullmatch(r'\d+',a)]
+            if not values: continue
+            return result(int(values[0])==seconds,f'Действующий записывающий процесс atop: интервал {seconds} с.',f'Действующий записывающий процесс atop: интервал {values[0]} с, ожидается {seconds} с.')
+    return pending('Не виден интервал работающей записи atop. Покажите два последовательных сохранённых отсчёта с разницей 420 секунд.')
+
+
+def probe_avbase(ctx,path='/var/lib/clamav'):
+    p=Path(path).expanduser()
+    if not p.is_dir(): return Result('fail','Каталог баз ClamAV не найден.')
+    bases=[a for a in p.iterdir() if a.is_file() and a.suffix in ('.cvd','.cld') and a.stat().st_size>0]
+    if not bases: return Result('fail','В указанном каталоге не найдены непустые базы ClamAV.')
+    newest=max(p.stat().st_mtime for p in bases)
+    return Result('ok',f'Найдены файлы баз ClamAV, последняя запись {datetime.fromtimestamp(newest).astimezone().isoformat(timespec="seconds")}.')
+
+
+def probe_backup_sample(ctx,path,member,original=''):
+    # Проверяет готовую копию на диске (каталог). Архив/репозиторий можно показать через его штатное восстановление.
+    root=Path(path).expanduser().resolve()
+    if not root.is_dir(): return pending('Для архива или репозитория покажите список данных и извлеките небольшой контрольный файл в отдельный каталог.')
+    p=(root/member).resolve()
+    try: p.relative_to(root)
+    except ValueError: return pending('Контрольный путь должен находиться внутри готовой копии.')
+    if original:
+        return probe_filepair(ctx,original,str(p))
+    return probe_file(ctx,str(p))
+
+
+def probe_journal(ctx,unit='',marker='',purpose=''):
+    if not marker: return pending('Нужно время события или отличимый контрольный текст для поиска в журнале.')
+    args=['--no-pager','-o','short-iso','-n','160']
+    if unit:
+        if not re.fullmatch(r'[A-Za-z0-9_][\w.@-]{0,80}(?:\.service)?',unit): raise Pending('Укажите допустимое имя службы')
+        args+=['-u',unit]
+    data=output('journalctl',*args,note='Записи журнала недоступны на текущем узле или с текущими правами')
+    matched=[line for line in data.splitlines() if marker.casefold() in line.casefold()]
+    if not matched: return pending('Контрольный текст в последних 160 записях не найден. Покажите событие в подходящем журнале.')
+    stamp=matched[-1].split(' ',1)[0]
+    return Result('ok',f'В журнале найдено совпадений: {len(matched)}' + (f'; время последнего: {clean(stamp,40)}.' if re.match(r'^\d{4}-',stamp) else '.'))
+
+
+def probe_artifacts(ctx,inventory,playbook):
+    # Только наличие материалов: playbook студента не запускается и не импортируется.
+    paths=[Path(x).expanduser().resolve() for x in (inventory,playbook)]
+    if paths[0]==paths[1]: return Result('fail','Для inventory и playbook указан один файл.')
+    for p in paths:
+        if not p.exists() or not (p.is_dir() and any(p.iterdir()) or p.is_file() and p.stat().st_size>0):
+            return Result('fail','Один из указанных материалов не найден или пуст.')
+    return Result('ok','Указаны существующие inventory и playbook. Результат применения проверяется на целевых узлах или по запуску студента.')
+
+def probe_samba_user(ctx,user,marker='',group_text=''):
+    import base64
+    data=output('samba-tool','user','show',account(user),note='Не удалось прочитать доменную учётную запись на контроллере Samba AD.')
+    found=bool(re.search(r'(?im)^sAMAccountName:{1,2}\s+',data))
+    if not found: return pending('В выводе Samba не найдена доменная учётная запись.')
+    if marker or group_text:
+        m=re.search(r'(?im)^displayName(:{1,2})\s*(.*)$',re.sub(r'\n ','',data))
+        value=''
+        if m:
+            try: value=base64.b64decode(m[2],validate=True).decode('utf-8') if m[1]=='::' else m[2]
+            except (ValueError,UnicodeError): value=''
+        ok=all(x.casefold() in value.casefold() for x in (marker,group_text) if x)
+        return result(ok,'В отображаемом имени доменной записи найдены указанные фамилия и группа.','Фамилия или группа в отображаемом имени не найдены.')
+    return Result('ok','Доменная учётная запись найдена на контроллере.')
+
+
+def probe_nft(ctx):
+    tables=as_json(output('nft','-j','list','ruleset',note='Для просмотра действующей политики nftables нужны права на этом узле'))
+    entities=tables.get('nftables',[])
+    hooks={(c.get('family'),c.get('table'),c.get('name')):c for e in entities if (c:=e.get('chain')) and c.get('hook')=='input' and c.get('family') in ('inet','ip','ip6')}
+    rules=[r for e in entities if (r:=e.get('rule')) and (r.get('family'),r.get('table'),r.get('chain')) in hooks]
+    return result(bool(hooks) and bool(rules),f'Найдены действующие входные цепочки nftables ({len(hooks)}) и правила в них ({len(rules)}).','Входные цепочки nftables с правилами не найдены.')
+
+def probe_certificate(ctx,leaf,ca,name):
+    p,q=(str(Path(x).expanduser().resolve()) for x in (leaf,ca))
+    if p==q or not Path(p).is_file() or not Path(q).is_file():
+        raise Pending('Укажите отдельные открытые сертификаты сайта и центра в PEM.')
+    name=dnsname(name)
+    san=output('openssl','x509','-in',p,'-noout','-ext','subjectAltName',note='Из файла сайта не удалось прочитать сертификат PEM')
+    if name not in {v.lower() for v in re.findall(r'(?i)DNS:([A-Za-z0-9.-]+)',san)}:
+        return Result('fail','В SAN сертификата нет имени '+name+'.')
+    r=call('openssl','verify','-CAfile',q,'-no-CApath','-no-CAstore','-purpose','sslserver','-verify_hostname',name,p)
+    return result(r.returncode==0,f'Сертификат для {name} выдан указанным доверенным центром и проходит проверку срока/цепочки.','Сертификат не прошёл проверку сроков, назначения или цепочки указанного CA.')
+
+
+# Правила привязаны к номерам Word-билетов, а не к нумерации единого бланка ПОКС.
+ROLES['rtr3']='третий маршрутизатор'
+PLANS={}
+
+def T(subject,n,title,*checks):
+    assert (subject,n) not in PLANS and {c.stage for c in checks}=={'1','2'}
+    PLANS[subject,n]=(title,checks)
+
+def S(stage,role,title,units=(),procs=()): return Q(stage,role,title,'service',units=units,procs=procs)
+
+def B(stage,role,title,*names): return Q(stage,role,title,'tool',names=names)
+
+def PK(stage,role,title,*packages): return Q(stage,role,title,'packages',sets=packages)
+
+def W(stage,role,title,url,**kw): return Q(stage,role,title,'http',url=url,**kw)
+
+def C(stage,role,title,host,port,**kw): return Q(stage,role,title,'tcp',host=host,port=port,**kw)
+
+def F(stage,role,title,path,**kw): return Q(stage,role,title,'file',path=path,**kw)
+
+SRV=I('server','IP или имя сервера')
+SRV1=I('srv1','IP или имя SRV-1')
+SRV2=I('srv2','IP или имя SRV-2')
+WEB=I('web_url','URL нужной страницы приложения')
+WEB2=I('second_url','URL второго сайта или узла')
+NAME=I('surname','Фамилия студента в проверяемых данных')
+MARK=I('marker','Отличимый текст на нужной странице')
+SSH=I('ssh_port','Порт SSH','22')
+CLIENT=O('client_ip','IP учебного клиента для проверки Match')
+DNS=I('dns','IP или имя DNS-сервера')
+DNSS=I('dns_port','Порт DNS','53')
+TIME=I('time_source','IP или имя учебного источника времени')
+USER=I('user','Имя учебной учётной записи')
+GROUP=I('group','Имя учебной группы')
+DIR=I('data_dir','Абсолютный путь к учебному каталогу')
+IFACE=O('interface','Имя интерфейса клиента, если их несколько')
+INV=I('inventory','Путь к файлу или каталогу inventory')
+PLAY=I('playbook','Путь к playbook студента')
+DB=O('db','Имя учебной БД, Enter — если она одна')
+DBSOCK=O('db_socket','Путь к сокету SQL, Enter — системный')
+DBHOST=I('db_host','IP или имя сервера MariaDB')
+DBPORT=I('db_port','Порт MariaDB','3306')
+PROJECT=O('project','Имя проекта Docker Compose, Enter — определить')
+DBSERVICE=O('db_service','Имя сервиса MariaDB, Enter — найти по образу')
+WEBSERVICE=O('web_service','Имя сервиса сайта, Enter — определить')
+CA=O('ca_file','Путь к сертификату учебного CA в PEM, Enter — доверие ОС')
+QUEUE=O('queue','Имя очереди CUPS, Enter — определить')
+RDP=I('rdp_port','Порт RDP','3389')
+NG= ('nginx.service',)
+AP= ('apache2.service','httpd.service')
+CH= ('chrony.service','chronyd.service')
+NFS= ('nfs-server.service','nfs-kernel-server.service')
+F2B= ('fail2ban.service',)
+CUPS= ('cups.service',)
+SMB= ('samba-ad-dc.service','samba.service')
+
+# АСОС
+T('asos',1,'Адрес, имя узла и доступ по SSH',
+  Q(1,'srv','У сервера требуемый постоянный адрес','ip',address=I('server_ip','Настроенный IP сервера'),static=True),
+  Q(1,'srv','У сервера задано нужное имя','hostname',expected=I('server_name','Имя сервера по работе')),
+  Q(1,'client','Сервер доступен со второго узла','ping',host=SRV),
+  C(2,'client','Сервер отвечает по SSH',SRV,SSH,ssh=True),
+  Q(2,'srv','Включены ключи и закрыт парольный вход root','sshd',case='keys'),
+  M(2,'client','Вход по ключу и журнал входов','Студент показывает вход по ключу и записи об успешной и неуспешной попытках на сервере.'))
+T('asos',2,'Прямая и обратная зоны BIND9',
+  S(1,'srv','Работает BIND9',('named.service','bind9.service'),('named',)),
+  Q(1,'client','Прямая A-запись веб-сервера','dns',server=DNS,port=DNSS,name=I('web_name','Имя веб-сервера в lab.test','web.lab.test'),expected=I('web_ip','Ожидаемый IP веб-сервера'),zone='lab.test'),
+  Q(1,'client','Прямая A-запись файлового сервера','dns',server=DNS,port=DNSS,name=I('files_name','Имя файлового сервера в lab.test','files.lab.test'),expected=I('files_ip','Ожидаемый IP файлового сервера'),zone='lab.test'),
+  Q(1,'client','Клиент разрешает имя в рабочей настройке','resolve',name=I('web_name','Имя веб-сервера','web.lab.test'),expected=I('web_ip','Ожидаемый IP веб-сервера')),
+  Q(2,'client','PTR веб-сервера','dns',server=DNS,port=DNSS,typ='PTR',name=I('web_ip','Ожидаемый IP веб-сервера'),expected=I('web_name','Имя веб-сервера','web.lab.test')),
+  Q(2,'client','PTR файлового сервера','dns',server=DNS,port=DNSS,typ='PTR',name=I('files_ip','Ожидаемый IP файлового сервера'),expected=I('files_name','Имя файлового сервера','files.lab.test')),
+  Q(2,'client','Псевдоним CNAME ведёт на веб-сервер','dns',server=DNS,port=DNSS,typ='CNAME',name=I('alias','Имя псевдонима в lab.test','www.lab.test'),expected=I('web_name','Имя веб-сервера','web.lab.test'),zone='lab.test'),
+  M(2,'client','Объяснение последствий ошибки записи','Попросите объяснить, чем ошибочный A, CNAME или PTR изменил бы наблюдаемый результат.'))
+T('asos',3,'DHCP и резервирование адреса',
+  Q(1,'client','На клиенте есть динамическая аренда','dhcp',interface=IFACE,dns=O('lease_dns','DNS из условий стенда, если известен')),
+  M(1,'srv','Заданы пул, маска и DNS','Покажите на DHCP-сервере диапазон, параметры и запись о выданной аренде клиента.'),
+  Q(2,'client','Клиент получил зарезервированный адрес','dhcp',interface=IFACE,expected=I('reserved_ip','Полный зарезервированный IP клиента')),
+  M(2,'srv','Резервация по MAC и обновление аренды','Покажите совпадение MAC, исключение адреса из общего пула и повторную выдачу по журналу.'))
+T('asos',4,'Пользователи отделов и делегирование прав',
+  Q(1,'srv','Пользователь входит в нужную группу отдела','identity',user=USER,group=GROUP),
+  Q(1,'srv','Пользователь второго отдела существует','identity',user=I('other_user','Имя пользователя второго отдела'),group=I('other_group','Группа второго отдела')),
+  Q(1,'srv','Общая папка доступна обычному участнику','access',path=DIR,write=False),
+  M(1,'srv','Права соответствуют двум отделам','Покажите доступ участника и отказ пользователю другого отдела.'),
+  Q(2,'srv','Служебная запись без интерактивной оболочки','identity',user=I('service_user','Служебная учётная запись'),nologin=True),
+  M(2,'srv','Ограниченное действие sudo и журнал','Покажите одно разрешённое действие, отказ для непредусмотренного действия и соответствующие события.'))
+T('asos',5,'Права Linux, ACL и наследование',
+  F(1,'srv','Проектная папка содержит контрольные данные',DIR,kind='dir'),
+  Q(1,'srv','Обнаружена учётная запись роли чтения','identity',user=I('reader','Имя пользователя с ролью чтения')),
+  Q(1,'srv','Обнаружена учётная запись роли записи','identity',user=I('writer','Имя пользователя с ролью изменения')),
+  M(1,'srv','Базовые права двух ролей','Под обычными пользователями покажите чтение и различие в праве изменить файл.'),
+  Q(2,'srv','Именованные ACL, маска и наследуемые права','acl',path=DIR),
+  M(2,'srv','Права новых файлов и действие маски','Покажите ACL нового файла и фактический доступ обеих ролей. Объясните маску.'))
+T('asos',6,'Контроллер Samba AD и доступ к общему ресурсу',
+  S(1,'srv','Работает контроллер Samba AD',SMB,('samba',)),
+  Q(1,'srv','На контроллере найдена доменная запись','samba_user',user=USER),
+  Q(1,'client','DNS обнаруживает службы edu.test','domain_dns',server=DNS,domain='edu.test'),
+  Q(2,'srv','В созданной доменной группе есть участники','domain_group',group=GROUP),
+  Q(2,'client','Доменная запись доступна через NSS','identity',user=I('domain_login','Имя входа доменного пользователя на Debian'),group=O('domain_group','Имя доменной группы в NSS, если отличается')),
+  M(2,'client','Доменный вход и доступ к папке','Войдите под участником и неучастником группы, покажите успешный доступ и отказ к одному ресурсу.'))
+T('asos',7,'OpenLDAP и репликация',
+  Q(1,'srv2','LDAP содержит два подразделения, пользователей и группу','ldap',host=SRV1,base='dc=college,dc=test',port=I('ldap_port','Порт LDAP','389')),
+  Q(2,'srv2','Контрольная LDAP-запись найдена на обоих узлах','ldap',host=SRV1,replica=SRV2,base='dc=college,dc=test',port=I('ldap_port','Порт LDAP','389'),changed_dn=I('ldap_dn','DN контрольной добавленной/изменённой записи')),
+  M(2,'srv2','Изменения приходят на реплику только для чтения','Покажите изменение и добавление с основного узла, оба результата на реплике, её режим и записи синхронизации.'))
+T('asos',8,'FreeRADIUS и политика доступа',
+  S(1,'srv','Работает FreeRADIUS',('freeradius.service','radiusd.service'),('freeradius','radiusd')),
+  M(1,'client','Разрешённая учётная запись получает Access-Accept','Покажите успешный запрос тестового клиента с учебными учётными данными.'),
+  Q(2,'srv','Событие найдено в журнале RADIUS','journal',unit=I('radius_unit','Имя службы RADIUS','freeradius.service'),marker=I('radius_log_marker','Отличимый фрагмент тестового события')),
+  M(2,'client','Политика различает запросы и клиентов','Покажите допустимый и отклонённый запросы с двух учебных клиентов и сопоставьте их с журналом.'))
+T('asos',9,'Доступ разных клиентов и SSH через IPsec',
+  C(1,'admin','Разрешённый клиент видит SSH',SRV,SSH,ssh=True),
+  W(1,'admin','Разрешённый клиент открывает HTTP-сайт',WEB),
+  W(1,'limited','Ограниченный клиент открывает HTTP-сайт',WEB),
+  C(1,'limited','С ограниченного клиента TCP SSH не устанавливается',SRV,SSH,blocked=True),
+  M(1,'srv','Отклонённые попытки записаны в журнал','Покажите журнал фильтра для проверенных запрещённых подключений.'),
+  Q(2,'srv','Поднят защищённый туннель strongSwan','ipsec'),
+  C(2,'admin','SSH отвечает по адресу через туннель',I('tunnel_ssh_host','Учебный адрес SSH, доступный через IPsec'),SSH,ssh=True),
+  M(2,'srv','SSH разрешён именно через туннель','Покажите недоступность SSH вне туннеля, срабатывание правила и защищённый трафик в захвате.'))
+T('asos',10,'FRR, OSPF и резервный маршрут',
+  Q(1,'rtr1','На RTR-1 есть соседство и маршруты OSPF area 0','ospf',routes=True,area0=True),
+  Q(1,'rtr2','На RTR-2 есть соседство и маршруты OSPF area 0','ospf',routes=True,area0=True),
+  Q(2,'rtr3','Третий маршрутизатор участвует в OSPF','ospf',routes=True,area0=True),
+  M(2,'rtr1','Переключение и возврат маршрута','Студент показывает предпочтительный путь, сам отключает учебный канал, показывает новый маршрут и трафик, затем возвращает канал и показывает журнал.'))
+T('asos',11,'CUPS и права на очередь печати',
+  S(1,'srv','Работает CUPS',CUPS,('cupsd',)),
+  Q(1,'srv','Настроена очередь CUPS','cups',queue=QUEUE),
+  M(1,'client','Печать документа с фамилией','Покажите отправку задания с клиента и результат печати или сформированный PDF.'),
+  M(2,'srv','Разные права печати и управления','Покажите отправку от участника, отказ обычному пользователю без права печати и действия оператора по журналу/очереди.'))
+T('asos',12,'Квоты на текущем диске',
+  Q(1,'srv','Каталог связан с текущим системным диском','current_disk',path=DIR),
+  F(1,'srv','В существующем каталоге есть тестовые данные',DIR,kind='dir'),
+  Q(2,'srv','Назначены мягкий и жёсткий лимиты','quota',path=DIR,who=I('quota_name','Имя пользователя или группы с квотой'),scope=I('quota_type','Вид квоты: user или group','user')),
+  M(2,'srv','Лимиты реально срабатывают','На учебных данных покажите состояние после превышения мягкой квоты и отказ на жёстком лимите. Скрипту не нужно заполнять диск.'))
+T('asos',13,'Сайты Apache и виртуальные хосты',
+  S(1,'srv','Работает Apache',AP,('apache2','httpd')),
+  W(1,'client','На первом сайте найдена фамилия',WEB,marker=NAME),
+  W(2,'client','Открывается отдельная страница второго виртуального хоста',WEB2,marker=I('second_marker','Текст, отличающий второй сайт от первого')),
+  Q(2,'client','У двух сайтов разные адреса','distinct',first=WEB,second=WEB2),
+  M(2,'srv','Apache различает сайты и пишет журналы','Покажите выбор двух сайтов по имени, соответствующие запросы и назначение журнала ошибок.'))
+T('asos',14,'Nginx как обратный прокси и HTTPS',
+  S(1,'srv2','Nginx работает на узле прокси',NG,('nginx',)),
+  W(1,'client','С клиента доступен результат приложения через прокси',WEB,marker=MARK),
+  W(2,'client','Имя и цепочка TLS проверяются при доступе к приложению',I('https_url','Полный HTTPS-адрес сайта на прокси'),marker=MARK,https=True,ca=CA),
+  W(2,'client','HTTP ведёт на HTTPS того же сайта',WEB,mode='https_redirect'),
+  M(2,'srv2','Прокси связан с отдельным приложением и журналом','Покажите узел приложения, выбранный upstream и записи запросов на прокси.'))
+T('asos',15,'MariaDB: две таблицы по две записи',
+  Q(1,'srv','В базе две таблицы по две записи, найдена фамилия','db',db=DB,sock=DBSOCK,check='counts',marker=NAME),
+  Q(1,'srv','Две таблицы связаны','db',db=DB,sock=DBSOCK,check='fk',proof='Если связь логическая, покажите ключи и совпадающие значения связанных записей.'),
+  C(2,'client','С другого узла доступен порт MariaDB',DBHOST,DBPORT),
+  M(2,'client','У приложения есть ограниченный доступ к БД','Под отдельной записью со второго узла покажите чтение, допустимое изменение тестовой записи и отказ в административной операции.'))
+T('asos',16,'База данных и сайт Moodle',
+  Q(1,'srv','База Moodle существует','db',db=DB,sock=DBSOCK,check='exists'),
+  M(1,'srv','Учётная запись Moodle подключается к своей БД','Студент показывает успешное подключение приложения и границы прав без передачи пароля скрипту.'),
+  W(2,'client','Сайт Moodle доступен с клиента',WEB,custom=True),
+  M(2,'client','Курс или запись сохраняется','Покажите фамилию в курсе/записи Moodle и её наличие после перезапуска служб.'))
+T('asos',17,'Веб-контейнер и перенос собственного образа',
+  Q(1,'srv1','На первом узле работает контейнер','container'),
+  W(1,'client','Страница контейнера содержит фамилию',WEB,marker=NAME),
+  Q(2,'srv2','На втором узле работает контейнер из исходного образа','container',digest=I('image_id','Полный ID собственного образа с первого узла')),
+  W(2,'client','Приложение на втором узле отдаёт страницу',WEB2,marker=NAME),
+  M(2,'srv2','Образ собран и перенесён без внешнего реестра','Покажите исходный образ и материалы локальной сборки и переноса.'))
+T('asos',18,'Docker Compose: простой контейнер и веб-приложение',
+  Q(1,'srv','Compose установлен и запустил контейнер','compose',project=PROJECT),
+  Q(2,'srv','Порт веб-приложения опубликован контейнером Compose','compose',project=PROJECT,mode='publish',port=I('published_port','Порт, опубликованный для веб-приложения')), 
+  W(2,'client','Веб-приложение открывается по сети, фамилия найдена',WEB,marker=NAME))
+T('asos',19,'Ansible, развёртывание сайта и повторный запуск',
+  B(1,'control','Ansible доступен','ansible'),
+  F(1,'control','Файл или каталог inventory подготовлен',INV,kind='dir_or_file'),
+  C(1,'control','Управляемый узел отвечает по SSH',SRV,SSH,ssh=True),
+  M(1,'control','Управляемый узел отвечает Ansible','Студент показывает успешное обращение к узлу из своего inventory.'),
+  Q(2,'control','Сохранены inventory и playbook','artifacts',inventory=INV,playbook=PLAY),
+  W(2,'control','Развёрнутая страница содержит фамилию',WEB,marker=NAME),
+  M(2,'control','Повторный запуск объяснён','Студент показывает результат повторного запуска playbook и объясняет строки changed/ok.'))
+T('asos',20,'Входная политика nftables',
+  Q(1,'srv','В ядре действуют входные цепочки nftables','nft'),
+  C(1,'admin','С административного узла открыт SSH',SRV,SSH,ssh=True),
+  W(1,'admin','С соседнего узла доступен HTTP',WEB),
+  C(2,'limited','Клиент без права администрирования не соединяется по SSH',SRV,SSH,blocked=True),
+  W(2,'limited','HTTP доступен обычному клиенту',WEB),
+  M(2,'srv','Прочие подключения отсекаются и журналируются','Покажите правило, порядок обработки и соответствующую запись о запрещённом соединении.'))
+T('asos',21,'Полная, инкрементальная и дифференциальная копии',
+  Q(1,'srv2','В полной копии есть контрольный файл данных','backup_sample',path=I('backup_dir','Каталог готовой полной копии'),member=I('sample_relative','Относительный путь контрольного файла в копии')),
+  M(1,'srv2','Охват полной копии и размещение на втором сервере','Покажите перечень сохранённых данных с фамилией и место хранения на втором узле.'),
+  Q(2,'srv1','Контрольный восстановленный файл совпадает с исходным','filepair',first=I('original','Исходный контрольный файл'),second=I('restored','Контрольный файл из отдельного каталога восстановления')),
+  M(2,'srv2','Корректно построены оба вида частичных копий','Покажите зависимости копий, состав и объём каждой, путь восстановления актуального состояния.'))
+T('asos',22,'Восстановление приложения после потери данных',
+  W(1,'srv1','Приложение отдаёт страницу с тестовой записью',WEB,marker=NAME),
+  F(1,'srv2','На втором узле есть артефакт резервной копии',I('backup_result','Путь к файлу или каталогу готовой копии'),kind='dir_or_file'),
+  W(2,'client','После восстановления с клиента открывается та же запись',WEB,marker=NAME),
+  M(2,'client','Восстановление выполнено из копии','Покажите потерю исходных данных в учебном сценарии, восстановление из копии, сохранение записи и сравнение времени с RPO/RTO.'))
+T('asos',23,'Графики ресурсов и пороговое уведомление',
+  W(1,'client','Панель мониторинга доступна',I('monitor_url','URL учебной панели мониторинга'),custom=True),
+  M(1,'client','Есть графики CPU, памяти и диска','Покажите свежие данные именно первого сервера по трём показателям.'),
+  M(2,'client','Второй узел, порог и событие','Покажите сбор показателей второго Debian, порог, график/уведомление и объясните отличие пика от устойчивой нагрузки.'))
+T('asos',24,'Анализ DNS/HTTP и сетевой неисправности',
+  Q(1,'client','Есть учебный DNS-ответ','dns',server=DNS,name=I('dns_name','Имя из учебного обмена DNS'),expected=O('dns_ip','Ожидаемый IP, если известен')),
+  W(1,'client','С клиента работает HTTP-обмен',WEB),
+  M(1,'client','Два инструмента показывают трафик','Покажите адреса, протоколы, порты и объём обмена в двух утилитах.'),
+  F(2,'client','Сохранён файл захвата',I('capture','Путь к учебному файлу pcap или pcapng'),kind='pcap'),
+  M(2,'client','Пакеты инцидента сопоставлены с журналом','Покажите небольшой захват, фильтр выбранного инцидента и запись той же службы в тот же момент.'))
+T('asos',25,'Ключевой SSH-доступ и Fail2ban',
+  C(1,'client','Доступен учебный сервер SSH',SRV,SSH,ssh=True),
+  M(1,'client','Пользователь входит по ключу, журнал фиксирует события','Покажите успешный вход и сохранённые события нескольких неверных попыток учебной записи.'),
+  Q(2,'srv','Действует временная защита SSH Fail2ban','fail2ban',jail=O('jail','Имя SSH jail, Enter — определить')),
+  M(2,'srv','Блокировка подтверждена журналом','Покажите событие временной блокировки учебного адреса и её длительность. Скрипт не выполняет попытки входа.'))
+T('asos',26,'Источник времени chrony и потеря синхронизации',
+  Q(1,'client','Клиент выбрал учебный источник времени','chrony',source=TIME),
+  Q(1,'client','Учебный источник отвечает NTP', 'ntp',host=TIME),
+  M(1,'client','Зафиксировано смещение','Покажите величину смещения в данных chrony на клиенте.'),
+  Q(2,'srv','Правила chrony различают разрешённый и посторонний адрес','ntp_access',client=I('allowed_ip','Адрес разрешённого клиента NTP'),other=I('other_ip','Учебный адрес за пределами разрешённой подсети')),
+  M(2,'client','Ограничение сети и потеря источника','Покажите ограничение на сервере, состояние клиента и журнал при временной недоступности источника.'))
+T('asos',27,'Периодический отчёт и восстановление веб-службы',
+  F(1,'srv','Файл отчёта существует и обновлялся',I('status_report','Путь к отчёту о состоянии веб-службы')),
+  Q(1,'srv','Найдено расписание отчёта','schedule',action='custom',when='any',timer=O('timer','Имя .timer, если используется systemd'),match=I('job','Имя файла задания или выполняемого сценария')),
+  M(1,'srv','В отчёте есть отметки времени','Покажите два последовательных запуска или записи с отметками времени.'),
+  W(2,'srv','После демонстрации веб-служба отвечает',WEB),
+  M(2,'srv','Расписание восстанавливает службу и пишет журнал','Покажите остановку учебной службы и её автоматический запуск с отметкой в журнале.'))
+T('asos',28,'GRE и IP-in-IP в PNetLab',
+  Q(1,'rtr1','На первом узле есть поднятый GRE','tunnel',kind='gre'),
+  Q(1,'rtr1','Тестовый трафик идёт через GRE','tunnel',kind='gre',dest=I('gre_test_ip','Адрес для связи через GRE')),
+  Q(1,'rtr1','Тестовый GRE-адрес отвечает','ping',host=I('gre_test_ip','Адрес для связи через GRE')),
+  Q(2,'rtr1','На узле есть IP-in-IP и маршрут через него','tunnel',kind='ipip',dest=I('ipip_test_ip','Адрес для связи через IP-in-IP')),
+  M(2,'rtr1','Проверены оба туннеля и их различия','Покажите адреса и связь двух узлов, захват с обоими протоколами, MTU и обоснуйте выбор. Если заменили GRE на IP-in-IP, покажите прежний результат GRE отдельно.'))
+T('asos',29,'Samba AD college.test, доменный вход и общий ресурс',
+  Q(1,'srv','Создано доменное подразделение students','samba_ou'),
+  Q(1,'srv','В первой учётной записи есть фамилия и группа','samba_user',user=I('account_one','Логин первой доменной записи'),marker=NAME,group_text='9САД-2.24'),
+  Q(1,'srv','Создана отдельная вторая учётная запись','samba_user',user=I('account_two','Логин второй доменной записи')),
+  Q(1,'srv','Логины различаются','distinct',first=I('account_one','Логин первой доменной записи'),second=I('account_two','Логин второй доменной записи')),
+  Q(1,'srv','Создана группа lab_9sad224','domain_group',group='lab_9sad224',allow_empty=True),
+  Q(1,'client','С клиента видны службы домена college.test','domain_dns',server=DNS,domain='college.test'),
+  Q(2,'client','Учётная запись рабочая в клиентской системе','identity',user=I('domain_login','Имя входа доменного пользователя на Debian')),
+  M(2,'client','Вход и контролируемый доступ к Samba','Покажите доменный вход, успех участника lab_9sad224, отказ неучастнику и записи аутентификации.'))
+T('asos',30,'Обновление пакетов через Ansible с проверкой сайта',
+  W(1,'control','Сайт на втором узле отдаёт страницу с фамилией',WEB,marker=NAME),
+  PK(1,'srv','Зафиксирована версия пакета веб-службы',I('web_package','Имя пакета веб-службы, например nginx')),
+  Q(2,'srv','В журнале есть обновление пакетов','pkg_history',pkg=O('updated_package','Имя обновлённого пакета, Enter — любое обновление')),
+  W(2,'control','После обновления страница с фамилией отвечает',WEB,marker=NAME),
+  M(2,'control','Связь обновления с запуском Ansible и план возврата','Покажите результат обновления на целевом узле, записи менеджера пакетов и порядок восстановления предыдущего состояния.'))
+
+# ПОКС
+T('poks',1,'LibreOffice Writer на двух клиентах',
+  PK(1,'pc1','Writer установлен','libreoffice-writer'),
+  Q(1,'pc1','DOCX открывается через Writer по умолчанию','docx'),
+  M(1,'pc1','Подготовленный DOCX открыт обычным пользователем','Попросите открыть учебный DOCX из файлового менеджера под обычной записью.'),
+  PK(2,'pc2','Writer установлен на втором ПК','libreoffice-writer'),
+  Q(2,'pc2','Та же ассоциация DOCX на втором ПК','docx'),
+  M(2,'srv2','Установка на PC-2 выполнена Ansible','Покажите результат на втором ПК и запуск настройки из inventory.'))
+T('poks',2,'Ansible и Fail2ban: три попытки, одна минута',
+  B(1,'srv2','Установлен Ansible','ansible'),
+  S(1,'srv1','Работает Fail2ban',F2B,('fail2ban-server',)),
+  M(1,'srv2','Пакет развёрнут через playbook','Покажите успешный результат playbook для SRV-1.'),
+  Q(2,'srv1','SSH jail: три попытки и 60 секунд','fail2ban',tries=3,seconds=60,jail=O('jail','Имя SSH jail, Enter — определить')),
+  M(2,'pc1','Блокировка подтверждена с PC-1','Покажите результат блокировки проверочного адреса и запись о бане/снятии бана в журнале.'))
+T('poks',3,'Установка и обновление Яндекс Браузера',
+  PK(1,'pc1','Установлен пакет Яндекс Браузера','yandex-browser-stable|yandex-browser-beta|yandex-browser'),
+  M(1,'pc1','Браузер установлен из подготовленного .deb и открыт','Покажите исходный учебный пакет и запущенный браузер.'),
+  Q(2,'pc1','В dpkg видно обновление до более новой версии','pkg_history',pkg=I('browser_pkg','Имя пакета Яндекс Браузера','yandex-browser-stable')),
+  M(2,'pc1','Профиль пользователя сохранился','Покажите сравнение двух версий и тот же профиль после обновления, например сохранённую закладку.'))
+T('poks',4,'Nginx под профилем AppArmor',
+  S(1,'srv1','Работает Nginx',NG,('nginx',)),
+  Q(1,'srv1','Профиль Nginx загружен','apparmor',profile=I('profile_name','Имя профиля AppArmor','nginx')),
+  Q(2,'srv1','Работающий Nginx под профилем enforce','apparmor',profile=I('profile_name','Имя профиля AppArmor','nginx'),enforce=True),
+  W(2,'pc1','Страница сайта открывается с PC-1',WEB),
+  M(2,'srv1','Правила ограничивают доступ к файлам','Покажите каталог сайта, список разрешённых путей и подтверждение отказа при обращении вне них.'))
+T('poks',5,'Подключение xrdp из Remmina',
+  PK(1,'pc1','Remmina и модуль RDP установлены','remmina','remmina-plugin-rdp'),
+  C(1,'pc1','С PC-1 доступен порт xrdp',SRV1,RDP),
+  M(1,'pc1','Remote Desktop открывается из Remmina','Покажите рабочий стол SRV-1 в реальном RDP-сеансе.'),
+  Q(2,'pc1','Сохранён RDP-профиль для SRV-1','profile',application='remmina',path=O('profile','Файл профиля, Enter — искать в профиле пользователя'),host=SRV1,port=RDP),
+  M(2,'pc1','Повторный вход обычного пользователя','Откройте сохранённый профиль и покажите повторный вход под обычной учётной записью.'))
+T('poks',6,'dnsmasq через Ansible с ежедневным перезапуском',
+  S(1,'srv1','Служба dnsmasq работает',('dnsmasq.service',),('dnsmasq',)),
+  M(1,'srv2','Служба развёрнута Ansible','Покажите результат установки и запуска dnsmasq из playbook для SRV-1.'),
+  Q(2,'srv1','Назначен ежедневный перезапуск в 08:00','schedule',action='dnsmasq',when='08:00',timer=O('timer','Имя .timer, если используется systemd')))
+T('poks',7,'Синхронизация времени четырёх узлов',
+  S(1,'srv1','На SRV-1 работает chrony',CH,('chronyd',)),
+  Q(1,'pc1','PC-1 синхронизируется с SRV-1','chrony',source=SRV1),
+  Q(2,'rtr1','RTR-1 синхронизируется с SRV-1','chrony',source=SRV1),
+  Q(2,'rtr2','RTR-2 синхронизируется с SRV-1','chrony',source=SRV1))
+T('poks',8,'Ansible: разные имена и пользователи на двух ПК',
+  Q(1,'pc1','На PC-1 нужное имя компьютера','hostname',expected=I('pc1_name','Ожидаемое имя PC-1')),
+  Q(1,'pc1','Учётная запись PC-1 создана','identity',user=I('pc1_user','Учётная запись PC-1')),
+  PK(1,'pc1','Firefox ESR установлен','firefox-esr'),
+  M(1,'srv2','Есть результат применения playbook к PC-1','Покажите успешное выполнение на PC-1.'),
+  Q(2,'pc2','На PC-2 нужное имя компьютера','hostname',expected=I('pc2_name','Ожидаемое имя PC-2')),
+  Q(2,'pc2','Учётная запись PC-2 создана','identity',user=I('pc2_user','Учётная запись PC-2')),
+  PK(2,'pc2','На PC-2 тоже установлен Firefox ESR','firefox-esr'),
+  Q(2,'pc2','Имена PC-1 и PC-2 различаются','distinct',first=I('pc1_name','Ожидаемое имя PC-1'),second=I('pc2_name','Ожидаемое имя PC-2')),
+  Q(2,'pc2','Учётные записи в заданиях двух ПК различаются','distinct',first=I('pc1_user','Учётная запись PC-1'),second=I('pc2_user','Учётная запись PC-2')),
+  M(2,'srv2','Узлы получили разные параметры из playbook','Покажите inventory и применение разных значений на PC-1 и PC-2.'))
+T('poks',9,'Перенос домашнего каталога через rsync',
+  B(1,'pc2','Утилита rsync доступна','rsync'),
+  F(1,'pc2','В целевом каталоге есть перенесённые данные',I('copied_home','Путь перенесённого домашнего каталога'),kind='dir'),
+  M(1,'pc2','Подтверждён перенос с PC-1','Покажите исходные файлы и их копии с правами и владельцем на PC-2.'),
+  Q(2,'pc2','Учётная запись имеет исходные UID и GID','identity',user=USER,uid=I('source_uid','UID пользователя на PC-1'),gid=I('source_gid','GID пользователя на PC-1')),
+  Q(2,'pc2','Пользователь имеет доступ к файлу','access',path=I('copied_file','Путь к конкретному перенесённому файлу'),write=False),
+  M(2,'pc2','Файл открывается от имени перенесённого пользователя','Войдите под этой записью и откройте контрольный файл.'))
+T('poks',10,'Open vSwitch: VLAN 100, 200 и 999',
+  Q(1,'rtr1','Open vSwitch содержит настроенные порты VLAN 100 и 200','ovs'),
+  M(1,'rtr1','Порты соответствуют SRV-1 и PC-1','Покажите соответствие физических/виртуальных портов схеме и trunk к маршрутизатору.'),
+  Q(2,'rtr1','В Open vSwitch виден VLAN управления 999','ovs',management=True),
+  M(2,'rtr1','Связь в своих VLAN подтверждена','Покажите связь устройств в сегментах и работу адреса управления через VLAN 999.'))
+T('poks',11,'FRR, OSPF и MD5 на двух маршрутизаторах',
+  Q(1,'rtr1','RTR-1: соседство и маршруты OSPF','ospf',routes=True),
+  Q(1,'rtr2','RTR-2: соседство и маршруты OSPF','ospf',routes=True),
+  Q(1,'fw1','FW-1: соседство и маршруты OSPF','ospf',routes=True),
+  Q(2,'rtr1','RTR-1 использует Message Digest на нужном канале','ospf',md5=True,interface=I('ospf_if','Интерфейс в сторону RTR-2')),
+  Q(2,'rtr2','RTR-2 использует Message Digest на нужном канале','ospf',md5=True,interface=I('ospf_if','Интерфейс в сторону RTR-1')),
+  M(2,'rtr1','Соседство между RTR-1 и RTR-2 стабильно с MD5','Покажите состояние Full на нужном интерфейсе. Сам ключ в отчёт заносить не нужно.'))
+T('poks',12,'GRE и маршруты между SRV-1 и SRV-2',
+  Q(1,'rtr1','GRE на RTR-1 имеет 10.255.0.1/30','tunnel',kind='gre',address='10.255.0.1',prefix=30),
+  Q(1,'rtr2','GRE на RTR-2 имеет 10.255.0.2/30','tunnel',kind='gre',address='10.255.0.2',prefix=30),
+  Q(2,'rtr1','К SRV-2 маршрут ведёт через GRE','tunnel',kind='gre',address='10.255.0.1',dest=SRV2),
+  Q(2,'rtr2','К SRV-1 маршрут ведёт через GRE','tunnel',kind='gre',address='10.255.0.2',dest=SRV1),
+  Q(2,'srv1','SRV-1 и SRV-2 обмениваются трафиком','ping',host=SRV2))
+T('poks',13,'DHCP: резервация 10.20.20.5 и учебный DNS',
+  Q(1,'pc1','PC-1 получил динамический IPv4-адрес','dhcp',interface=IFACE),
+  Q(2,'pc1','В аренде есть адрес 10.20.20.5 и DNS 10.20.10.10','dhcp',interface=IFACE,expected='10.20.20.5',dns='10.20.10.10',router='10.20.20.1'),
+  M(2,'rtr1','Адрес закреплён за MAC PC-1','Покажите резервацию в конфигурации и повторную выдачу именно PC-1.'))
+T('poks',14,'SSH для netuser на 2222, две попытки и баннер',
+  C(1,'pc1','SSH отвечает на заданном порту 2222',SRV1,2222,ssh=True),
+  Q(1,'srv1','Учётная запись netuser существует','identity',user='netuser'),
+  Q(2,'srv1','Включены ограничение пользователя, две попытки и баннер','sshd',case='netuser',user='netuser',client_addr=CLIENT,local_port=2222),
+  M(2,'pc1','Показан штатный вход и баннер','Покажите вход netuser и отказ иному пользователю. Проверка не вводит пароли и не перебирает входы.'))
+T('poks',15,'xrdp с доступом только для PC-1',
+  C(1,'pc1','Порт xrdp доступен с PC-1',SRV1,RDP),
+  M(1,'pc1','Открывается рабочий стол SRV-1','Покажите живой графический сеанс.'),
+  C(2,'limited','Подключение к RDP с другого узла не проходит',SRV1,RDP,blocked=True),
+  M(2,'srv1','Правило допускает только PC-1','Покажите действующее правило по адресу PC-1 и отказ с другого учебного узла либо доказательство блокировки по правилу.'))
+T('poks',16,'Установка, обновление и повторная установка приложений',
+  PK(1,'pc1','Три пакета установлены',I('package1','Пакет первого приложения'),I('package2','Пакет второго приложения'),I('package3','Пакет третьего приложения')),
+  Q(1,'pc1','Указаны три разных пакета','distinct',first=I('package1','Пакет первого приложения'),second=I('package2','Пакет второго приложения'),third=I('package3','Пакет третьего приложения')),
+  Q(2,'pc1','Первое приложение обновлено','pkg_history',pkg=I('package1','Пакет первого приложения')),
+  Q(2,'pc1','Второе приложение удалено и установлено снова','pkg_history',pkg=I('package2','Пакет второго приложения'),mode='reinstalled'),
+  M(2,'pc1','Третье приложение запускается обычным пользователем','Покажите запуск третьего приложения и что остальные доступны из меню.'))
+T('poks',17,'Установка Nginx через Ansible на PC-2',
+  B(1,'srv2','Ansible доступен на SRV-2','ansible'),
+  S(1,'pc2','На PC-2 работает Nginx',NG,('nginx',)),
+  M(1,'srv2','Удалённая установка выполнена playbook','Покажите результат запуска playbook, нацеленного на PC-2.'),
+  W(2,'pc1','С PC-1 открывается нужная страница PC-2',WEB,marker=MARK,custom=True))
+T('poks',18,'FileZilla: SFTP на 2222 и сохранённый профиль',
+  Q(1,'srv1','Учётная запись transferuser создана','identity',user='transferuser'),
+  PK(1,'pc1','FileZilla установлена','filezilla'),
+  C(1,'pc1','SRV-1 отвечает по SSH на 2222',SRV1,2222,ssh=True),
+  M(1,'pc1','Установлено соединение SFTP через FileZilla','Покажите подключение как transferuser и домашний каталог на сервере.'),
+  Q(2,'pc1','Загруженный обратно файл совпадает с исходным','filepair',first=I('upload_file','Исходный локальный тестовый файл'),second=I('download_file','Тот же файл, скачанный обратно в отдельное место')),
+  Q(2,'pc1','В FileZilla есть профиль SFTP для transferuser','profile',application='filezilla',path=O('profile','Файл sitemanager.xml, Enter — найти автоматически'),host=SRV1,port=2222,user='transferuser'))
+T('poks',19,'Учебный CA и HTTPS web.campus.test',
+  S(1,'srv1','Работает Nginx',NG,('nginx',)),
+  Q(1,'srv1','Сертификат web.campus.test проходит проверку по учебному CA','certificate',leaf=I('site_cert','Файл открытого сертификата сайта в PEM'),ca=I('issuer_cert','Открытый сертификат учебного CA в PEM'),name='web.campus.test',proof='Покажите сертификаты CA и сайта, издателя и имя web.campus.test в SAN. Закрытые ключи не нужны.'),
+  W(2,'pc1','HTTPS сайта проходит проверку имени и доверия',I('https_url','HTTPS-адрес сайта','https://web.campus.test'),site='web.campus.test',https=True,ca=CA,address=O('web_address','IP учебного сайта, Enter — использовать DNS')),
+  M(2,'pc1','Браузер открывает сайт без предупреждения','Покажите доверенный корневой CA и действующее соединение в браузере PC-1 без обхода предупреждения.'))
+T('poks',20,'Импорт users.csv в CAMPUS.TEST',
+  Q(1,'srv2','Логины из CSV входят в доменную группу staff','domain_group',group='staff',csv_path=I('users_csv','Путь к исходному users.csv'),column=O('csv_login_column','Колонка с логинами, Enter — определить')),
+  Q(2,'pc1','NSS видит импортированного пользователя и staff','identity',user=I('domain_login','Имя доменного пользователя в NSS'),group=I('staff_nss','Имя группы staff в NSS','staff')),
+  Q(2,'pc1','Домашний каталог доступен в его сеансе','identity',user=I('domain_login','Имя доменного пользователя в NSS'),session=True),
+  M(2,'pc1','Пользователь входит в доменную сессию','Покажите вход одной из записей CSV в домен и открытие её домашнего каталога.'))
+T('poks',21,'Два сайта через Nginx и Basic Authentication',
+  S(1,'edge1','На EDGE-1 работает Nginx',NG,('nginx',)),
+  W(1,'pc1','apps.campus.test отдаёт страницу SRV-2', 'http://apps.campus.test',address=O('edge_ip','IP EDGE-1, Enter — использовать DNS'),marker=I('apps_marker','Отличимый текст страницы SRV-2')),
+  M(1,'edge1','Каждое имя ведёт к правильному серверу','Покажите связь web.campus.test с SRV-1 и apps.campus.test с SRV-2 и отличимые ответы двух серверов.'),
+  W(2,'pc1','web.campus.test спрашивает логин через HTTP Basic','http://web.campus.test',address=O('edge_ip','IP EDGE-1, Enter — использовать DNS'),mode='basic_challenge'),
+  M(2,'pc1','Работает вход под portaluser','Введите учебные данные по билету в браузере и покажите страницу SRV-1. Пароль в отчёт не записывайте.'))
+T('poks',22,'Сетевая PDF-очередь CUPS по умолчанию',
+  Q(1,'srv1','На сервере есть PDF-очередь','cups',queue=O('server_queue','Имя PDF-очереди на сервере'),virtual=True),
+  Q(1,'pc1','Клиент видит сетевую очередь','cups',queue=QUEUE,remote=True),
+  Q(2,'pc1','Очередь выбрана по умолчанию у пользователя','cups',queue=QUEUE,default=True,remote=True),
+  F(2,'srv1','Найден PDF тестовой страницы',I('print_pdf','Путь к PDF, полученному печатью'),kind='pdf'),
+  M(2,'pc1','PDF получен из очереди PC-1','Покажите тестовое задание и готовый PDF именно от этой печати. Если PDF хранится на клиенте, предъявите его там.'))
+T('poks',23,'Compose: веб-приложение и MariaDB, порт 8080',
+  Q(1,'srv2','В Compose работают приложение и MariaDB','compose',project=PROJECT,mode='pair',db_service=DBSERVICE,web_service=WEBSERVICE),
+  W(2,'pc1','Приложение отвечает на порту 8080',I('web_url','URL приложения с портом :8080'),port=8080,custom=True),
+  Q(2,'srv2','MariaDB хранит данные на постоянном томе или bind mount','compose',project=PROJECT,mode='persist',db_service=DBSERVICE,web_service=WEBSERVICE,db_dir=I('db_datadir','Путь каталога данных внутри контейнера','/var/lib/mysql')),
+  M(2,'pc1','Тестовая запись переживает перезапуск','Внесите различимую запись в учебное приложение, перезапустите контейнеры сами и покажите ту же запись с PC-1.'))
+T('poks',24,'Сетевой каталог NFS /srv/shared',
+  Q(1,'srv1','Сервер экспортирует /srv/shared','export',path='/srv/shared'),
+  Q(1,'pc1','Клиент использует данный экспорт','nfs',path=I('mount_dir','Точка монтирования NFS на PC-1')),
+  Q(2,'pc1','Найдено автоматическое подключение NFS','nfs',path=I('mount_dir','Точка монтирования NFS на PC-1'),auto=True),
+  Q(2,'pc1','Обычный пользователь может читать и писать','access',path=I('nfs_test_path','Тестовый файл или каталог внутри NFS'),write=True),
+  M(2,'pc1','Файл реально прочитан и записан','Покажите запись в учебный файл и его чтение после автоподключения.'))
+T('poks',25,'Обновление Debian и проверка Firefox ESR',
+  PK(1,'pc1','Firefox ESR установлен после обновления','firefox-esr'),
+  Q(1,'pc1','В истории Debian есть обновление пакетов','pkg_history'),
+  M(1,'pc1','Firefox работает после обновления','Покажите Firefox ESR и доступ к внутреннему сайту после обновления.'),
+  M(2,'pc1','Снимок PNetLab сделан до обновления','Покажите снимок с датой до обновления. Если приложение отказало, покажите восстановление. При штатном обновлении отменять его не требуется.'))
+T('poks',26,'ClamAV, обновление сигнатур и карантин',
+  B(1,'pc1','Команда ClamAV доступна','clamscan','clamdscan'),
+  M(1,'pc1','Папка пользователя проверена','Покажите результат сканирования целевого каталога.'),
+  Q(2,'pc1','В каталоге есть базы сигнатур','avbase',path=I('clam_db','Каталог баз ClamAV','/var/lib/clamav')),
+  M(2,'pc1','Базы обновляются, карантин работает','Покажите действующий freshclam или задание обновления, каталог карантина и результат перемещения учебного тестового образца без удаления.'))
+T('poks',27,'rsnapshot: /etc ежедневно, семь поколений',
+  B(1,'srv1','rsnapshot доступен','rsnapshot'),
+  Q(1,'srv1','Копия /etc находится в /var/backups/rsnapshot','rsnapshot',conf=I('rsnapshot_conf','Главный файл rsnapshot','/etc/rsnapshot.conf')),
+  Q(2,'srv1','Настроено хранение семи поколений','rsnapshot',conf=I('rsnapshot_conf','Главный файл rsnapshot','/etc/rsnapshot.conf'),retention=True,level=I('snapshot_level','Имя уровня ежедневных копий','daily')),
+  Q(2,'srv1','Расписание ежедневное','schedule',action='rsnapshot',level=I('snapshot_level','Имя уровня ежедневных копий','daily'),timer=O('timer','Имя .timer, если используется systemd')),
+  Q(2,'srv1','Восстановленный файл совпадает с предыдущей копией','filepair',first=I('backup_file','Контрольный файл из предыдущего поколения'),second=I('restored','Файл, отдельно восстановленный из него')))
+T('poks',28,'atop: 420 секунд; процессы Apache в htop',
+  B(1,'srv1','atop доступен','atop'),
+  Q(1,'srv1','Процесс записи atop настроен на 420 секунд','atop'),
+  B(2,'srv1','htop установлен','htop'),
+  S(2,'srv1','В системе есть процессы Apache',(),('apache2','httpd')),
+  M(2,'srv1','Apache найден в htop','Покажите поиск или фильтр по процессам Apache в интерфейсе htop.'))
+T('poks',29,'Веб-приложение на Apache, PHP и MariaDB',
+  S(1,'srv1','Apache работает',AP,('apache2','httpd')),
+  S(1,'srv1','MariaDB работает',('mariadb.service','mysql.service'),('mariadbd','mysqld')),
+  W(1,'pc1','Открывается страница приложения',WEB,custom=True),
+  Q(2,'srv1','В appdb есть импортированные таблицы','db',db='appdb',sock=DBSOCK,check='tables'),
+  W(2,'pc1','На сайте видны данные подготовленного приложения',WEB,marker=I('app_record','Отличимый текст данных, которые выводятся из appdb')),
+  M(2,'srv1','Схема соответствует database.sql','Покажите результат импорта и подключение приложения к appdb под отдельной записью.'))
+T('poks',30,'Вход в CAMPUS.TEST и доверие к CA в Firefox ESR',
+  PK(1,'pc1','Firefox ESR установлен','firefox-esr'),
+  Q(1,'pc1','Доменный пользователь определяется через NSS','identity',user=I('domain_login','Имя доменной записи в NSS')),
+  M(1,'pc1','PC-1 вошёл в домен CAMPUS.TEST','Покажите активное присоединение к домену и вход под доменной записью.'),
+  W(2,'pc1','Сайт доступен по TLS с правильным именем','https://web.campus.test',site='web.campus.test',https=True,ca=CA),
+  M(2,'pc1','Корневой сертификат доверен Firefox ESR','Покажите https://web.campus.test в Firefox ESR без предупреждения и доверие к учебному CA.'))
+
+
+THEORY = {'asos': {1: 'Объясните структуру каталога LDAP: DN, OU, записи пользователей и групп; для чего применяются '
+             'ACL и репликация каталога.',
+          2: 'Как Docker Compose описывает многосервисное приложение? Объясните назначение сети, '
+             'именованного тома и проверки готовности сервиса.',
+          3: 'Сравните SNMP, анализ потоков NetFlow/sFlow и захват пакетов. Для каких задач применяют каждый '
+             'способ мониторинга сети?',
+          4: 'Опишите основные компоненты CUPS и путь задания печати от клиентского приложения до очереди и '
+             'устройства.',
+          5: 'Что регистрируют журналы SSH и как Fail2ban использует повторяющиеся ошибки аутентификации для '
+             'защиты сервера?',
+          6: 'Объясните назначение пользовательских, групповых и служебных учётных записей Linux и принцип '
+             'наименьших привилегий.',
+          7: 'Объясните назначение inventory, playbook и модулей Ansible. Что означает идемпотентность при '
+             'повторном запуске?',
+          8: 'Раскройте порядок выдачи адреса DHCP-клиенту, понятия аренды, пула адресов и резервирования по '
+             'MAC-адресу.',
+          9: 'Объясните различие образа и контейнера Docker, назначение слоя образа, сети контейнеров и '
+             'тома.',
+          10: 'Сравните назначение NAP и IPsec. Объясните, как IPsec защищает трафик и чем отличаются '
+              'транспортный и туннельный режимы.',
+          11: 'Сравните NFS и Samba по протоколам, типичным клиентам и способу управления доступом к '
+              'файловому ресурсу.',
+          12: 'Опишите управление пакетами Debian: репозитории, зависимости и обновления безопасности. '
+              'Почему перед обновлением сервера проверяют состояние служб?',
+          13: 'Что такое дисковая квота? Объясните различие мягкого и жёсткого лимитов, а также '
+              'пользовательской и групповой квоты.',
+          14: 'Как веб-сервер обрабатывает HTTP-запрос и выбирает виртуальный хост? Назовите основные '
+              'журналы Apache и их назначение.',
+          15: 'Объясните назначение NTP и chrony, роль источника времени и влияние рассинхронизации часов на '
+              'сетевые службы.',
+          16: 'Раскройте модель AAA в RADIUS и опишите роли сервера, клиента RADIUS и источника учётных '
+              'записей.',
+          17: 'Объясните назначение TLS-сертификата, цепочки доверия и шифрования HTTPS. Чем обратный прокси '
+              'отличается от прямого?',
+          18: 'Сравните полную, инкрементальную и дифференциальную резервные копии по объёму, скорости '
+              'создания и восстановлению.',
+          19: 'Объясните назначение Pod, Deployment и Service в Kubernetes и связь реплик с доступностью '
+              'приложения.',
+          20: 'Опишите архитектуру Moodle и взаимодействие веб-сервера, PHP-кода и базы данных MariaDB при '
+              'входе пользователя.',
+          21: 'Сравните MariaDB и MySQL и объясните, как реляционная СУБД обеспечивает целостность данных и '
+              'транзакции.',
+          22: 'Объясните принцип работы stateful firewall и смысл политики «запрещено всё, что явно не '
+              'разрешено».',
+          23: 'Чем списки ACL отличаются от стандартных прав владельца, группы и остальных пользователей? '
+              'Объясните наследование и маску ACL.',
+          24: 'Какие показатели используют для мониторинга производительности сервера? Объясните смысл '
+              'загрузки CPU, памяти, диска и load average.',
+          25: 'Сравните GRE и IP-in-IP по инкапсуляции, поддержке типов трафика, накладным расходам и '
+              'типичным ограничениям.',
+          26: 'Объясните иерархию DNS, различие авторитетного и рекурсивного серверов и назначение записей '
+              'A, CNAME, MX и PTR.',
+          27: 'Сравните серверные дистрибутивы Debian и Ubuntu Server: как выбрать подходящий вариант с '
+              'учётом стабильности, поддержки и назначения сервера?',
+          28: 'Объясните понятия RPO и RTO, правило 3-2-1 и почему резервную копию необходимо проверять '
+              'восстановлением.',
+          29: 'Опишите роль контроллера домена Samba AD и взаимодействие DNS, Kerberos и LDAP при работе '
+              'доменной учётной записи.',
+          30: 'Сравните cron и systemd timers. Как устроены периодический запуск задачи, контроль её '
+              'результата и журналирование?'},
+ 'poks': {1: 'Что предоставляет служба удалённых рабочих столов? Сравните удалённую сессию, удалённое '
+             'управление отдельным компьютером и локальный вход.',
+          2: 'Сравните удалённую командную сессию SSH и графический удалённый рабочий стол. Как ключевая '
+             'аутентификация и ограничение прав снижают риск удалённого доступа?',
+          3: 'Как клиент получает адрес по DHCP? Объясните назначение аренды, резервации, DNS-сервера и '
+             'записи имени узла.',
+          4: 'Какие проверки нужно выполнить после установки настольного приложения? Почему важно учитывать '
+             'источник пакета, зависимости и учётную запись, под которой запускается программа?',
+          5: 'Какие причины могут мешать приложению запускаться в Linux? Объясните, как различаются ошибки '
+             'архитектуры, библиотек, прав доступа и пользовательского профиля.',
+          6: 'Почему при переносе домашнего каталога важно учитывать UID, GID, права и дополнительные '
+             'атрибуты? Чем перенос учётной записи отличается от переноса её файлов?',
+          7: 'Что такое Inventory, playbook и идемпотентность в Ansible? Почему повторный запуск '
+             'автоматизации не должен создавать новые дубликаты пользователей и настроек?',
+          8: 'Чем RAID отличается от резервной копии? Сравните полное, инкрементное и дифференциальное '
+             'копирование пользовательских данных.',
+          9: 'Чем сетевой файловый ресурс отличается от домашнего каталога на клиенте? Для чего рабочему '
+             'месту нужны CUPS и синхронизация времени?',
+          10: 'Чем защита конечной точки отличается от фильтрации трафика на маршрутизаторе? Какие события '
+              'должны попадать в журнал безопасности рабочей станции?',
+          11: 'Объясните принцип наименьших привилегий. Сравните обычные права Linux, ACL и профили AppArmor '
+              'или SELinux как средства ограничения доступа.',
+          12: 'Как Ansible использует Inventory и удалённый доступ для настройки рабочего места? Что '
+              'означает идемпотентная установка приложения?',
+          13: 'Какие показатели помогают оценить состояние клиентского компьютера? Как связать высокую '
+              'загрузку ресурса с конкретным приложением?',
+          14: 'Чем Zero Touch Installation отличается от установки, требующей ручного ввода основных '
+              'параметров? Какие данные должны быть подготовлены до запуска такой установки?',
+          15: 'Какие проверки подтверждают готовность клиентского компьютера к работе в организации? Как '
+              'связаны адресация, учётная запись, приложение, сертификат и инвентарная запись?',
+          16: 'Опишите последовательность сетевой загрузки клиента. Для чего в PXE-среде нужны DHCP, TFTP и '
+              'источник загрузочных файлов?',
+          17: 'Объясните различие образа и контейнера. Для чего контейнерному приложению нужны сеть, '
+              'постоянное хранилище и проверка готовности?',
+          18: 'Зачем организации разделяют обновления на тестовую и рабочую группы? Что нужно проверить до '
+              'установки обновления и как планируют возврат?',
+          19: 'Объясните различия ISO-образа установочного носителя, образа виртуального диска и эталонного '
+              'образа системы. Какие сведения важно зафиксировать при подготовке эталона?',
+          20: 'Как связаны центр сертификации, сертификат веб-сервера и доверенное хранилище клиента? Какие '
+              'причины могут вызвать предупреждение HTTPS?',
+          21: 'Какие сведения входят в инвентарную запись компьютера? Объясните, зачем администратору '
+              'получать данные о системе автоматически и сохранять их по каждому узлу.',
+          22: 'Сравните прямое подключение к веб-сайту, прямой прокси и обратный прокси. Где пользователь '
+              'вводит данные при веб-аутентификации?',
+          23: 'Сравните статическую и динамическую маршрутизацию. Что такое соседство OSPF, метрика и '
+              'сходимость маршрутов?',
+          24: 'Объясните инкапсуляцию GRE и различие внешнего и внутреннего пакета. Обеспечивает ли GRE '
+              'шифрование передаваемых данных?',
+          25: 'Что называют виртуализацией пользовательского состояния? Чем централизованный домашний '
+              'каталог отличается от переноса файлов вручную между компьютерами?',
+          26: 'Какие этапы включает жизненный цикл приложения на рабочем месте? Что следует учитывать при '
+              'установке, обновлении, удалении и возврате к предыдущей версии?',
+          27: 'Для чего применяют виртуальные коммутаторы и VLAN? Чем разделение широковещательных доменов '
+              'помогает управлять доступом между рабочими местами?',
+          28: 'Чем импорт доменных пользователей отличается от создания локальных учётных записей? Какие '
+              'службы и параметры клиента необходимы для доменного входа?',
+          29: 'Опишите этапы жизненного цикла компьютера и сравните ручную установку, развертывание из '
+              'образа, сетевую загрузку и автоматизированную настройку. Какие сведения нужно собрать до '
+              'выбора метода?',
+          30: 'Как шифрование LUKS защищает данные на выключенном устройстве? Чем ключ восстановления '
+              'отличается от пароля входа пользователя?'}}
+
+
+# Точка входа и отчёты
+try:
+    REPORT_TZ=ZoneInfo('Asia/Krasnoyarsk')
+except ZoneInfoNotFoundError:
+    REPORT_TZ=timezone.utc
+
+SOURCE_INFO={'asos':'МДК 02.01, 9САД-2.24: редакция билетов с правками № 12, 15 и 18',
+             'poks':'МДК 02.02, 9САД-1.24: редакция билетов после сверки с единым бланком'}
+
+
+def now(): return datetime.now(REPORT_TZ)
+
+
+def subject_type(s):
+    aliases={'asos':'asos','асос':'asos','02.01':'asos','poks':'poks','покс':'poks','02.02':'poks'}
+    try: return aliases[s.strip().casefold()]
+    except KeyError as e: raise argparse.ArgumentTypeError('Введите asos / АСОС / 02.01 либо poks / ПОКС / 02.02') from e
+
+
+def int_range(s):
+    try: n=int(s)
+    except ValueError as e: raise argparse.ArgumentTypeError('Введите номер от 1 до 30') from e
+    if not 1<=n<=30: raise argparse.ArgumentTypeError('Введите номер от 1 до 30')
+    return n
+
+
+def params_in(check):
+    for arg in check.args.values():
+        if isinstance(arg,Param): yield arg
+        if isinstance(arg,tuple): yield from (x for x in arg if isinstance(x,Param))
+
+
+def row_id(check,idx): return check.stage+'.'+str(idx+1).zfill(2)
+
+
+def get_theory(subject,n): return THEORY[subject][n]
+
+
+def menu(prompt, options):
+    for i,(_,label) in enumerate(options,1): print(f'  {i}. {label}')
+    while True:
+        val=ask(prompt+' (Enter — выход): ')
+        if not val: return None
+        if val.isdigit() and 1<=int(val)<=len(options): return options[int(val)-1][0]
+        if val.casefold() in {key for key,_ in options}: return val.casefold()
+        print('Укажите номер из списка.')
+
+
+def print_plan(subject,n):
+    title,checks=PLANS[subject,n]
+    print(f'{SUBJECTS[subject]}, билет № {n:02d}: {title}\n')
+    print('Теория: '+get_theory(subject,n))
+    ps={}
+    for stage in ('1','2'):
+        print(f'\nЭтап {stage}: '+('базовый' if stage=='1' else 'повышенный'))
+        for idx,c in enumerate(checks):
+            if c.stage!=stage: continue
+            print(f'  {row_id(c,idx)} [{ROLES[c.role]}] {c.title}' + (' (показ студентом)' if c.probe=='manual' else ''))
+            if c.proof: print('       '+c.proof)
+            for p in params_in(c): ps.setdefault(p.key,p)
+    if ps:
+        print('\nПараметры, если нужно указать их заранее:')
+        for p in ps.values(): print(f'  --set {p.key}=…  {p.label}'+(f' (по умолчанию: {p.default})' if p.default else ''))
+
+
+def classify(rows):
+    r=[x for x in rows if x['status']!='skipped']
+    if not r: return 'этап не проверялся'
+    if any(x['status'] in BAD for x in r): return 'есть несовпадения'
+    if all(x['status'] in GOOD for x in r): return 'подтверждён'
+    return 'нужны дополнительные доказательства'
+
+
+def make_report(subject,ticket,student,node,rows,theory=None):
+    title,_=PLANS[subject,ticket]
+    return {'version':VERSION,'time':now().isoformat(timespec='seconds'),'subject':subject,'ticket':ticket,
+            'title':title,'source':SOURCE_INFO[subject], 'node':node,'student':student,
+            'rows':rows,'theory':theory}
+
+
+def report_text(doc):
+    rows=doc['rows']; n=doc['ticket']
+    head=[f'{SUBJECTS[doc["subject"]]}, билет № {n:02d}',doc['title'],
+          'Проверено: '+doc['time'], 'Узел запуска: '+ROLES.get(doc['node'],doc['node']),
+          'Студент/номер: '+(doc['student'] or 'не указан'), 'Основание: '+doc['source'],
+          '', 'Теория: '+get_theory(doc['subject'],n)]
+    if doc.get('theory'):
+        x=doc['theory'];head+=['Запись преподавателя: '+LABELS[x['status']]+'. '+x['note']]
+    head+=['','Практическая часть']
+    for stage in ('1','2'):
+        items=[r for r in rows if r['stage']==stage]
+        head+=['',f'Этап {stage}: {classify(items)}.']
+        for x in items:
+            if x['status']=='skipped': continue
+            head.append(f'  {x["id"]} {LABELS[x["status"]]} [{ROLES[x["role"]]}]: {x["title"]}')
+            head.append('     '+x['note'])
+    head+=['','Отметки вручную относятся к демонстрации. Отсутствие данных или запуск с другого узла не считается ошибкой студента.','Оценку выставляет преподаватель; скрипт не выставляет балл.','']
+    return '\n'.join(head)
+
+
+def persist_report(doc,path):
+    n=doc['ticket']
+    if path:
+        prefix=Path(path).expanduser()
+        if prefix.suffix in ('.txt','.json'): prefix=prefix.with_suffix('')
+    else:
+        name=f'{doc["subject"]}_{n:02d}_{doc["node"]}_{now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:6]}'
+        prefix=Path('otchety_ekzamen')/name
+    prefix.parent.mkdir(parents=True,exist_ok=True)
+    files=(prefix.with_name(prefix.name+'.txt'),prefix.with_name(prefix.name+'.json'))
+    if any(p.exists() or p.is_symlink() for p in files):
+        raise OSError('Имя отчёта уже занято. Укажите другое --report.')
+    # Исключительное создание защищает уже имеющиеся отчёты.
+    for p,s in zip(files,(report_text(doc),json.dumps(doc,ensure_ascii=False,indent=2)+'\n')):
+        with p.open('x',encoding='utf-8') as f: f.write(s)
+    return files
+
+
+def finish(doc,args):
+    rows=doc['rows']
+    print('\nИтог:\n  Этап 1 — '+classify([r for r in rows if r['stage']=='1'])+'.')
+    print('  Этап 2 — '+classify([r for r in rows if r['stage']=='2'])+'.')
+    for status,title in ((GOOD,'подтверждено'),(BAD,'есть несовпадение'),({'pending','other'},'ещё проверить')):
+        print(f'  {title}: {sum(r["status"] in status for r in rows)}')
+    if not args.no_report:
+        try: txt,js=persist_report(doc,args.report)
+        except OSError as e:
+            print('Отчёт не записан: '+clean(e),file=sys.stderr)
+            print(report_text(doc))
+            return 2
+        print(f'Отчёт для преподавателя: {txt}\nДанные для объединения: {js}')
+    if any(x['status'] in BAD for x in rows): return 1
+    return 2 if not any(x['status'] in GOOD for x in rows) or any(x['status'] in ('pending','other') for x in rows) else 0
+
+
+def verify_check(ctx,c):
+    try:
+        fn=globals()['probe_'+c.probe]
+        params=ctx.params(c)
+        def too_long(*_):
+            raise Pending('Проверка превысила 15 с; проверьте доступность указанного узла.')
+        previous=signal.signal(signal.SIGALRM,too_long)
+        signal.setitimer(signal.ITIMER_REAL,15)
+        try:
+            return fn(ctx,**params)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL,0)
+            signal.signal(signal.SIGALRM,previous)
+    except Pending as e:
+        return pending(str(e))
+    except PermissionError:
+        return pending('Не хватает прав на чтение; можно подтвердить по демонстрации.')
+    except (OSError,ValueError,TypeError,KeyError,IndexError,csv.Error,configparser.Error) as e:
+        return pending(f'Не удалось разобрать результат проверки ({type(e).__name__}); покажите результат вручную.')
+
+
+def manual_entry():
+    a=ask('    д — подтверждено, н — не выполнено, Enter — оставить: ').casefold()
+    if a not in ('д','да','y','yes','н','нет','n','no'): return None
+    n=clean(ask('    Что показал студент (без паролей): '),400)
+    if not n:
+        print('    Отметка оставлена без изменений: нужно кратко записать, что увидели.')
+        return None
+    return ('manual_ok' if a in ('д','да','y','yes') else 'manual_fail',n)
+
+
+def validate_report(v):
+    if not isinstance(v,dict) or v.get('version')!=VERSION:
+        raise ValueError('Нужны JSON-отчёты этой версии скрипта.')
+    subject,n=v.get('subject'),v.get('ticket')
+    if (subject,n) not in PLANS or not isinstance(n,int): raise ValueError('Неизвестный билет в отчёте.')
+    _,checks=PLANS[subject,n]
+    base={row_id(c,i):c for i,c in enumerate(checks)}
+    if not isinstance(v.get('student'),str) or not isinstance(v.get('node'),str): raise ValueError('Отчёт не содержит сведений о студенте или узле.')
+    if not isinstance(v.get('rows'),list) or len(v['rows'])!=len(base): raise ValueError('Неполный список пунктов в отчёте.')
+    t=datetime.fromisoformat(v['time'])
+    if t.utcoffset() is None: raise ValueError('В отчёте нет часового пояса.')
+    observed=set()
+    for r in v['rows']:
+        k=r['id'];c=base[k]
+        if k in observed or r['stage']!=c.stage or r['role']!=c.role or r['title']!=c.title or r['status'] not in LABELS or not isinstance(r['note'],str):
+            raise ValueError('Пункт не совпадает с программой проверки билета.')
+        observed.add(k)
+        r['note']=clean(r['note'],700)
+        when=datetime.fromisoformat(r['observed'])
+        if when.utcoffset() is None: raise ValueError('В отчёте нет времени наблюдения.')
+    theory=v.get('theory')
+    if theory is not None:
+        if not isinstance(theory,dict) or theory.get('status') not in ('manual_ok','manual_fail') or not isinstance(theory.get('note'),str):
+            raise ValueError('Некорректная запись по теории.')
+        theory['note']=clean(theory['note'],700)
+    return t
+
+
+def combine(paths):
+    docs=[]
+    for name in paths:
+        doc=json.loads(read_text(name,1_000_000))
+        docs.append((validate_report(doc),doc))
+    if len(docs)<2: raise ValueError('Укажите минимум два отчёта .json.')
+    docs.sort(key=lambda i:i[0]); first=docs[0][1]
+    key=lambda d:(d['subject'],d['ticket'],clean(d['student']).casefold())
+    if any(key(d)!=key(first) for _,d in docs): raise ValueError('Можно объединять отчёты только по одному билету и одному студенту.')
+    if not first['student']:
+        print('В отчётах не указан студент. Сверьте, что они относятся к одной работе.')
+    best={}
+    theory=None
+    for _,doc in docs:
+        if doc.get('theory'): theory=doc['theory']
+        for r in doc['rows']:
+            old=best.get(r['id'])
+            if old is None:
+                best[r['id']]=r;continue
+            # Последнее доказательство важнее раннего. Пропуски не отменяют наблюдения.
+            priority={'other':0,'skipped':0,'pending':1,'ok':2,'manual_ok':2,'fail':2,'manual_fail':2}
+            p,n=priority[old['status']],priority[r['status']]
+            if n>p or n==p and datetime.fromisoformat(r['observed'])>=datetime.fromisoformat(old['observed']): best[r['id']]=r
+    return make_report(first['subject'],first['ticket'],first['student'],'сводный отчёт',list(best.values()),theory)
+
+
+def cli():
+    parser=argparse.ArgumentParser(description='Проверяет практические задания 60 экзаменационных билетов АСОС и ПОКС на учебных ВМ Debian 13.',
+        formatter_class=argparse.RawDescriptionHelpFormatter,epilog='''
+Быстрый старт: python3 proverka_biletov.py
+В меню выберите дисциплину, номер билета и узел, где открыли терминал.
+Запросы идут на указанные узлы учебной сети. Скрипт не меняет службы,
+не вводит пароли, не разрывает соединения, не запускает playbook и не
+пересоздаёт контейнеры. Создаёт только файлы отчёта.
+
+Примеры:
+  python3 proverka_biletov.py --list --subject poks
+  python3 proverka_biletov.py --subject asos --ticket 18 --show
+  python3 proverka_biletov.py --subject asos --ticket 18 --node srv \\
+    --student Иванов --set project=exam --set published_port=8080
+  python3 proverka_biletov.py --subject asos --ticket 18 --node client \\
+    --student Иванов --set web_url=http://192.168.10.5:8080 --set surname=Иванов
+  python3 proverka_biletov.py --merge сервер.json клиент.json
+
+Если нужный результат виден только на другой ВМ, запустите тот же файл там
+или отметьте результат показа вручную. Для объединения используйте один и
+тот же идентификатор студента. В отчёт вводите только наблюдаемые результаты.
+Для локальных привилегированных настроек подходят права администратора ВМ;
+проверки домашнего каталога, Writer и Remmina делайте под пользователем.
+Код возврата: 0 — выбранные пункты подтверждены, 1 — есть несовпадение,
+2 — нужны подтверждения или не удалось выполнить запрос.
+''')
+    parser.add_argument('--subject','--mdk',type=subject_type,help='asos / АСОС / 02.01 или poks / ПОКС / 02.02')
+    parser.add_argument('--ticket',type=int_range,help='номер Word-билета от 1 до 30')
+    parser.add_argument('--node',help='роль текущего узла; доступные роли показывает --show')
+    parser.add_argument('--stage',choices=('1','2','all'),default='all',help='проверять этап 1, этап 2 или оба (all)')
+    parser.add_argument('--set',dest='settings',metavar='ИМЯ=ЗНАЧЕНИЕ',action='append',default=[],help='задать параметр без повторного ввода; список в --show')
+    parser.add_argument('--student',help='идентификатор студента для отчёта')
+    parser.add_argument('--list',action='store_true',help='вывести названия билетов')
+    parser.add_argument('--show',action='store_true',help='показать теорию и критерии выбранного билета')
+    parser.add_argument('--theory',action='store_true',help='добавить ручную отметку ответа на теорию')
+    parser.add_argument('--no-prompt',action='store_true',help='не задавать вопросов; отсутствующие данные оставить на ручную проверку')
+    parser.add_argument('--report',metavar='ПУТЬ',help='сохранить TXT и JSON с этим базовым именем')
+    parser.add_argument('--no-report',action='store_true',help='не писать отчёт на диск')
+    parser.add_argument('--merge',nargs='+',metavar='JSON',help='объединить отчёты с разных узлов одного билета')
+    parser.add_argument('--version',action='version',version='Проверка билетов '+VERSION)
+    a=parser.parse_args()
+    if a.merge:
+        try: merged=combine(a.merge)
+        except (Pending,ValueError,OSError,TypeError,KeyError) as e:
+            parser.error(clean(e))
+        print(report_text(merged))
+        return finish(merged,a)
+    if a.list:
+        for s in ((a.subject,) if a.subject else SUBJECTS):
+            print(SUBJECTS[s])
+            for n in range(1,31): print(f'  {n:02d}. {PLANS[s,n][0]}')
+        return 0
+    interactive=sys.stdin.isatty() and not a.no_prompt
+    if not a.subject:
+        if not interactive:
+            parser.print_help();return 0 if len(sys.argv)==1 else 2
+        print('Проверка экзаменационных билетов Debian 13\n')
+        a.subject=menu('Дисциплина',list(SUBJECTS.items()))
+        if not a.subject: return 0
+    if not a.ticket:
+        if not interactive: parser.error('Укажите --ticket 1…30.')
+        while not a.ticket:
+            x=ask('Номер билета (1–30; ? — список; Enter — выход): ')
+            if not x: return 0
+            if x=='?':
+                for n in range(1,31): print(f'  {n:02d}. {PLANS[a.subject,n][0]}')
+            else:
+                try: a.ticket=int_range(x)
+                except argparse.ArgumentTypeError: print('Нужен номер от 1 до 30.')
+    title,checks=PLANS[a.subject,a.ticket]
+    if a.show:
+        print_plan(a.subject,a.ticket);return 0
+    if sys.platform!='linux':
+        parser.error('Запустите файл в терминале учебной ВМ Debian 13; с ПК можно открыть её консоль в PNetLab.')
+    print(f'\n{SUBJECTS[a.subject]}, билет № {a.ticket:02d}: {title}')
+    print('Теория: '+get_theory(a.subject,a.ticket))
+    roles=list(dict.fromkeys(c.role for c in checks if a.stage in ('all',c.stage)))
+    if a.node is None:
+        if len(roles)==1: a.node=roles[0]
+        elif interactive:
+            print('\nНа каком узле сейчас открыт терминал?')
+            a.node=menu('Узел',[(r,ROLES[r]+' ('+r+')') for r in roles])
+            if not a.node: return 0
+        else:
+            parser.error('Выберите --node: '+', '.join(roles)+'.')
+    if a.node not in roles: parser.error('Для выбранных этапов доступны узлы: '+', '.join(roles)+'.')
+    student=clean(a.student or (ask('Студент или номер работы (Enter — без имени): ') if interactive else ''),100)
+    values={}
+    keys={p.key for c in checks for p in params_in(c)}
+    for s in a.settings:
+        k,sep,v=s.partition('=')
+        if not sep or k not in keys: parser.error('Неизвестный параметр. Посмотрите --show: '+clean(k))
+        values[k]=v
+    ctx=Context(values,not interactive)
+    consumes_surname=any(p.key=='surname' for c in checks if a.stage in ('all',c.stage) and c.role==a.node for p in params_in(c))
+    if not values.get('surname') and consumes_surname and student and not any(x.isdigit() for x in student):
+        if interactive:
+            values['surname']=ask(f'Фамилия в данных работы [{student}]: ') or student
+        elif len(student.split())==1:
+            values['surname']=student
+    print('\nТекущий узел: '+ROLES[a.node]+'. Проверки разных узлов можно объединить по JSON-отчётам.')
+    rows=[]
+    for stage in ('1','2'):
+        if a.stage not in ('all',stage): visible_stage=False
+        else: visible_stage=True; print(f'\nЭтап {stage} — '+('базовый' if stage=='1' else 'повышенный'))
+        for idx,c in enumerate(checks):
+            if c.stage!=stage: continue
+            rid=row_id(c,idx)
+            if not visible_stage: match=Result('skipped','Выбран другой этап.')
+            elif c.role!=a.node: match=Result('other','Запуск на узле «'+ROLES[c.role]+'» или демонстрация преподавателю.')
+            else:
+                print(f'  {rid} {c.title}')
+                match=verify_check(ctx,c)
+                print('     '+LABELS[match.status]+': '+clean(match.note,550))
+                if c.proof and match.status!='ok': print('     '+c.proof)
+            rows.append({'id':rid,'stage':stage,'role':c.role,'title':c.title,'status':match.status,
+                         'note':clean(match.note,550),'observed':now().isoformat(timespec='seconds')})
+    theory=None
+    if a.theory and interactive:
+        print('\nОтвет на теорию: '+get_theory(a.subject,a.ticket))
+        entry=manual_entry()
+        if entry: theory={'status':entry[0],'note':entry[1]}
+    remaining=[r for r in rows if r['status'] in ('pending','other','fail')]
+    if remaining and interactive:
+        choice=ask('\nОтметить результаты демонстрации: 1 — на этом узле, 2 — на всех, Enter — сохранить отчёт: ')
+        if choice in ('1','2'):
+            by_id={row_id(c,i):c for i,c in enumerate(checks)}
+            for r in remaining:
+                if choice=='1' and r['role']!=a.node: continue
+                c=by_id[r['id']]
+                print(f'  {r["id"]} [{ROLES[c.role]}] {c.title}')
+                print('    '+(c.proof or 'Покажите результат, описанный в пункте.'))
+                m=manual_entry()
+                if m:
+                    r['note']=clean(m[1]+f' [До показа: {LABELS[r["status"]]}. {r["note"]}]',700)
+                    r['status']=m[0];r['observed']=now().isoformat(timespec='seconds')
+    others=list(dict.fromkeys(r['role'] for r in rows if r['status']=='other'))
+    if others: print('Остались проверки на узлах: '+', '.join(f'{ROLES[x]} (--node {x})' for x in others)+'.')
+    return finish(make_report(a.subject,a.ticket,student,a.node,rows,theory),a)
+
+
+if __name__=='__main__':
+    try:
+        sys.exit(cli())
+    except KeyboardInterrupt:
+        print('\nПроверка прервана.',file=sys.stderr)
+        sys.exit(130)
