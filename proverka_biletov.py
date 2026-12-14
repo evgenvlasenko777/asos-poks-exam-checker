@@ -34,7 +34,7 @@ from urllib.parse import urljoin, urlsplit
 from xml.etree import ElementTree
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-VERSION = '1.0'
+VERSION = '1.1'
 SUBJECTS = {'asos': 'АСОС, МДК 02.01', 'poks': 'ПОКС, МДК 02.02'}
 ROLES = {'srv':'сервер', 'client':'клиент', 'srv1':'SRV-1', 'srv2':'SRV-2',
          'pc1':'PC-1', 'pc2':'PC-2', 'rtr1':'RTR-1', 'rtr2':'RTR-2', 'fw1':'FW-1',
@@ -42,9 +42,9 @@ ROLES = {'srv':'сервер', 'client':'клиент', 'srv1':'SRV-1', 'srv2':'
          'limited':'ограниченный клиент', 'local':'узел с результатом'}
 GOOD = {'ok', 'manual_ok'}
 BAD = {'fail', 'manual_fail'}
-LABELS = {'ok':'ОК', 'fail':'НЕ СОВПАЛО', 'pending':'НУЖНА ПРОВЕРКА',
+LABELS = {'ok':'ПОДТВЕРЖДЕНО', 'fail':'НЕ ПРОШЛО', 'pending':'НЕ ПРОВЕРЕНО',
           'manual_ok':'ПОДТВЕРЖДЕНО ВРУЧНУЮ', 'manual_fail':'НЕ ВЫПОЛНЕНО ПО ДЕМОНСТРАЦИИ',
-          'other':'ДРУГОЙ УЗЕЛ', 'skipped':'ПРОПУЩЕНО'}
+          'other':'НЕ ПРОВЕРЕНО: ДРУГОЙ УЗЕЛ', 'skipped':'ПРОПУЩЕНО'}
 BIN_PATH = '/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin'
 NET_TIMEOUT = 3.0
 DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
@@ -2104,14 +2104,35 @@ def row_id(check,idx): return check.stage+'.'+str(idx+1).zfill(2)
 def get_theory(subject,n): return THEORY[subject][n]
 
 
-def menu(prompt, options):
+def menu(prompt, options, parse=None):
+    numbers={str(i):key for i,(key,_) in enumerate(options,1)}
+    keys={key for key,_ in options}
     for i,(_,label) in enumerate(options,1): print(f'  {i}. {label}')
     while True:
         val=ask(prompt+' (Enter — выход): ')
         if not val: return None
-        if val.isdigit() and 1<=int(val)<=len(options): return options[int(val)-1][0]
-        if val.casefold() in {key for key,_ in options}: return val.casefold()
+        if val in numbers: return numbers[val]
+        try: key=parse(val) if parse else val.casefold()
+        except argparse.ArgumentTypeError: key=None
+        if key in keys: return key
         print('Укажите номер из списка.')
+
+
+def detect_role(roles,hostname):
+    name=re.sub(r'[-_]','',hostname.split('.',1)[0].casefold())
+    aliases={'server':'srv','server1':'srv1','server2':'srv2','pc':'client',
+             'client1':'pc1','client2':'pc2','router1':'rtr1','router2':'rtr2',
+             'router3':'rtr3','firewall1':'fw1','ctrl':'control','controller':'control'}
+    name=aliases.get(name,name)
+    if name in roles: return name,'по имени ВМ'
+    generic={'srv1':'srv','srv2':'srv','pc1':'client','pc2':'client'}.get(name)
+    if generic in roles:
+        # A numbered peer's name must not select the generic peer's role.
+        groups={'srv':{'srv1','srv2'},'client':{'pc1','pc2'}}
+        if not groups[generic].intersection(roles): return generic,'по имени ВМ'
+    if roles==['local'] or (len(roles)==1 and name not in ROLES):
+        return roles[0],'единственная роль в выбранных этапах'
+    return 'unknown',''
 
 
 def print_plan(subject,n):
@@ -2131,12 +2152,11 @@ def print_plan(subject,n):
         for p in ps.values(): print(f'  --set {p.key}=…  {p.label}'+(f' (по умолчанию: {p.default})' if p.default else ''))
 
 
-def classify(rows):
-    r=[x for x in rows if x['status']!='skipped']
-    if not r: return 'этап не проверялся'
-    if any(x['status'] in BAD for x in r): return 'есть несовпадения'
-    if all(x['status'] in GOOD for x in r): return 'подтверждён'
-    return 'нужны дополнительные доказательства'
+def report_counts(rows):
+    total=sum(r['status']!='skipped' for r in rows)
+    ok=sum(r['status'] in GOOD for r in rows)
+    failed=sum(r['status'] in BAD for r in rows)
+    return f'подтверждено {ok} из {total}, не прошли {failed}, не проверены {total-ok-failed}'
 
 
 def make_report(subject,ticket,student,node,rows,theory=None):
@@ -2148,21 +2168,29 @@ def make_report(subject,ticket,student,node,rows,theory=None):
 
 def report_text(doc):
     rows=doc['rows']; n=doc['ticket']
-    head=[f'{SUBJECTS[doc["subject"]]}, билет № {n:02d}',doc['title'],
-          'Проверено: '+doc['time'], 'Узел запуска: '+ROLES.get(doc['node'],doc['node']),
-          'Студент/номер: '+(doc['student'] or 'не указан'), 'Основание: '+doc['source'],
-          '', 'Теория: '+get_theory(doc['subject'],n)]
+    node=doc['node']
+    role=ROLES.get(node,'не определена' if node=='unknown' else node)
+    if doc.get('role_info'): role+=' ('+doc['role_info']+')'
+    head=['ОТЧЁТ О ПРОВЕРКЕ',f'{SUBJECTS[doc["subject"]]}, билет № {n:02d}',doc['title'],
+          'Время: '+doc['time']]
+    if doc.get('hostname'): head+=['Имя ВМ: '+doc['hostname']]
+    head+=['Роль: '+role]
+    if doc.get('student'): head+=['Студент или номер работы: '+doc['student']]
+    head+=['Основание: '+doc['source'], '', 'Теория: '+get_theory(doc['subject'],n)]
     if doc.get('theory'):
         x=doc['theory'];head+=['Запись преподавателя: '+LABELS[x['status']]+'. '+x['note']]
     head+=['','Практическая часть']
     for stage in ('1','2'):
         items=[r for r in rows if r['stage']==stage]
-        head+=['',f'Этап {stage}: {classify(items)}.']
+        name='базовый' if stage=='1' else 'усложнённый'
+        state=report_counts(items) if any(r['status']!='skipped' for r in items) else 'не проверялся'
+        head+=['',f'Этап {stage} ({name}): {state}.']
         for x in items:
             if x['status']=='skipped': continue
             head.append(f'  {x["id"]} {LABELS[x["status"]]} [{ROLES[x["role"]]}]: {x["title"]}')
             head.append('     '+x['note'])
-    head+=['','Отметки вручную относятся к демонстрации. Отсутствие данных или запуск с другого узла не считается ошибкой студента.','Оценку выставляет преподаватель; скрипт не выставляет балл.','']
+    head+=['','Итог: '+report_counts(rows)+'.',
+           'Пункты без подтверждения можно проверить на нужной ВМ или по демонстрации. Оценку выставляет преподаватель.','']
     return '\n'.join(head)
 
 
@@ -2186,15 +2214,11 @@ def persist_report(doc,path):
 
 def finish(doc,args):
     rows=doc['rows']
-    print('\nИтог:\n  Этап 1 — '+classify([r for r in rows if r['stage']=='1'])+'.')
-    print('  Этап 2 — '+classify([r for r in rows if r['stage']=='2'])+'.')
-    for status,title in ((GOOD,'подтверждено'),(BAD,'есть несовпадение'),({'pending','other'},'ещё проверить')):
-        print(f'  {title}: {sum(r["status"] in status for r in rows)}')
+    print('\n'+report_text(doc))
     if not args.no_report:
         try: txt,js=persist_report(doc,args.report)
         except OSError as e:
             print('Отчёт не записан: '+clean(e),file=sys.stderr)
-            print(report_text(doc))
             return 2
         print(f'Отчёт для преподавателя: {txt}\nДанные для объединения: {js}')
     if any(x['status'] in BAD for x in rows): return 1
@@ -2222,6 +2246,19 @@ def verify_check(ctx,c):
         return pending(f'Не удалось разобрать результат проверки ({type(e).__name__}); покажите результат вручную.')
 
 
+def check_on_node(ctx,c,node):
+    where=f'Для этого пункта нужен узел «{ROLES[c.role]}» (--node {c.role}).'
+    if node=='unknown':
+        note='Роль этой ВМ не определена. '+where
+        # A local observation is useful, but cannot prove a role-specific result.
+        if c.probe in ('tool','packages','service','compose','container'):
+            observation=verify_check(ctx,c)
+            note+=' На этой ВМ: '+observation.note
+        return pending(note)
+    if c.role!=node: return Result('other',where)
+    return verify_check(ctx,c)
+
+
 def manual_entry():
     a=ask('    д — подтверждено, н — не выполнено, Enter — оставить: ').casefold()
     if a not in ('д','да','y','yes','н','нет','n','no'): return None
@@ -2233,8 +2270,8 @@ def manual_entry():
 
 
 def validate_report(v):
-    if not isinstance(v,dict) or v.get('version')!=VERSION:
-        raise ValueError('Нужны JSON-отчёты этой версии скрипта.')
+    if not isinstance(v,dict) or v.get('version') not in ('1.0',VERSION):
+        raise ValueError('Нужны JSON-отчёты скрипта версии 1.0 или 1.1.')
     subject,n=v.get('subject'),v.get('ticket')
     if (subject,n) not in PLANS or not isinstance(n,int): raise ValueError('Неизвестный билет в отчёте.')
     _,checks=PLANS[subject,n]
@@ -2290,7 +2327,8 @@ def cli():
     parser=argparse.ArgumentParser(description='Проверяет практические задания 60 экзаменационных билетов АСОС и ПОКС на учебных ВМ Debian 13.',
         formatter_class=argparse.RawDescriptionHelpFormatter,epilog='''
 Быстрый старт: python3 proverka_biletov.py
-В меню выберите дисциплину, номер билета и узел, где открыли терминал.
+В меню выберите предмет и номер билета. Отчёт появится в терминале.
+Если нужно указать роль ВМ или параметры задания, добавьте --guided.
 Запросы идут на указанные узлы учебной сети. Скрипт не меняет службы,
 не вводит пароли, не разрывает соединения, не запускает playbook и не
 пересоздаёт контейнеры. Создаёт только файлы отчёта.
@@ -2321,7 +2359,9 @@ def cli():
     parser.add_argument('--list',action='store_true',help='вывести названия билетов')
     parser.add_argument('--show',action='store_true',help='показать теорию и критерии выбранного билета')
     parser.add_argument('--theory',action='store_true',help='добавить ручную отметку ответа на теорию')
-    parser.add_argument('--no-prompt',action='store_true',help='не задавать вопросов; отсутствующие данные оставить на ручную проверку')
+    prompt_mode=parser.add_mutually_exclusive_group()
+    prompt_mode.add_argument('--guided',action='store_true',help='уточнить роль ВМ и параметры задания, записать результаты демонстрации')
+    prompt_mode.add_argument('--no-prompt',action='store_true',help='не задавать вопросов даже о предмете и номере билета')
     parser.add_argument('--report',metavar='ПУТЬ',help='сохранить TXT и JSON с этим базовым именем')
     parser.add_argument('--no-report',action='store_true',help='не писать отчёт на диск')
     parser.add_argument('--merge',nargs='+',metavar='JSON',help='объединить отчёты с разных узлов одного билета')
@@ -2331,7 +2371,6 @@ def cli():
         try: merged=combine(a.merge)
         except (Pending,ValueError,OSError,TypeError,KeyError) as e:
             parser.error(clean(e))
-        print(report_text(merged))
         return finish(merged,a)
     if a.list:
         for s in ((a.subject,) if a.subject else SUBJECTS):
@@ -2339,11 +2378,13 @@ def cli():
             for n in range(1,31): print(f'  {n:02d}. {PLANS[s,n][0]}')
         return 0
     interactive=sys.stdin.isatty() and not a.no_prompt
+    guided=a.guided and interactive
+    if a.guided and not guided: parser.error('Режим --guided требует ввода в терминале.')
     if not a.subject:
         if not interactive:
             parser.print_help();return 0 if len(sys.argv)==1 else 2
         print('Проверка экзаменационных билетов Debian 13\n')
-        a.subject=menu('Дисциплина',list(SUBJECTS.items()))
+        a.subject=menu('Предмет',list(SUBJECTS.items()),subject_type)
         if not a.subject: return 0
     if not a.ticket:
         if not interactive: parser.error('Укажите --ticket 1…30.')
@@ -2360,61 +2401,60 @@ def cli():
         print_plan(a.subject,a.ticket);return 0
     if sys.platform!='linux':
         parser.error('Запустите файл в терминале учебной ВМ Debian 13; с ПК можно открыть её консоль в PNetLab.')
-    print(f'\n{SUBJECTS[a.subject]}, билет № {a.ticket:02d}: {title}')
-    print('Теория: '+get_theory(a.subject,a.ticket))
     roles=list(dict.fromkeys(c.role for c in checks if a.stage in ('all',c.stage)))
-    if a.node is None:
-        if len(roles)==1: a.node=roles[0]
-        elif interactive:
+    hostname=clean(socket.gethostname(),100)
+    if a.node is not None:
+        if a.node not in roles: parser.error('Для выбранных этапов доступны узлы: '+', '.join(roles)+'.')
+        node,role_info=a.node,'указана через --node'
+    else:
+        node,role_info=detect_role(roles,hostname)
+        if guided and (len(roles)>1 or node=='unknown'):
             print('\nНа каком узле сейчас открыт терминал?')
-            a.node=menu('Узел',[(r,ROLES[r]+' ('+r+')') for r in roles])
-            if not a.node: return 0
-        else:
-            parser.error('Выберите --node: '+', '.join(roles)+'.')
-    if a.node not in roles: parser.error('Для выбранных этапов доступны узлы: '+', '.join(roles)+'.')
-    student=clean(a.student or (ask('Студент или номер работы (Enter — без имени): ') if interactive else ''),100)
+            node=menu('Узел',[(r,ROLES[r]+' ('+r+')') for r in roles])
+            if not node: return 0
+            role_info='выбрана преподавателем'
+    student=clean(a.student or (ask('Студент или номер работы (Enter — без имени): ') if guided else ''),100)
     values={}
     keys={p.key for c in checks for p in params_in(c)}
     for s in a.settings:
         k,sep,v=s.partition('=')
         if not sep or k not in keys: parser.error('Неизвестный параметр. Посмотрите --show: '+clean(k))
         values[k]=v
-    ctx=Context(values,not interactive)
-    consumes_surname=any(p.key=='surname' for c in checks if a.stage in ('all',c.stage) and c.role==a.node for p in params_in(c))
+    ctx=Context(values,not guided)
+    consumes_surname=any(p.key=='surname' for c in checks if a.stage in ('all',c.stage) and c.role==node for p in params_in(c))
     if not values.get('surname') and consumes_surname and student and not any(x.isdigit() for x in student):
-        if interactive:
+        if guided:
             values['surname']=ask(f'Фамилия в данных работы [{student}]: ') or student
         elif len(student.split())==1:
             values['surname']=student
-    print('\nТекущий узел: '+ROLES[a.node]+'. Проверки разных узлов можно объединить по JSON-отчётам.')
+    print(f'\nПроверяю {SUBJECTS[a.subject]}, билет № {a.ticket:02d}: {title}.',flush=True)
     rows=[]
     for stage in ('1','2'):
-        if a.stage not in ('all',stage): visible_stage=False
-        else: visible_stage=True; print(f'\nЭтап {stage} — '+('базовый' if stage=='1' else 'повышенный'))
+        selected=a.stage in ('all',stage)
+        if selected: print(f'  Проверяю этап {stage}…',flush=True)
         for idx,c in enumerate(checks):
             if c.stage!=stage: continue
             rid=row_id(c,idx)
-            if not visible_stage: match=Result('skipped','Выбран другой этап.')
-            elif c.role!=a.node: match=Result('other','Запуск на узле «'+ROLES[c.role]+'» или демонстрация преподавателю.')
-            else:
-                print(f'  {rid} {c.title}')
-                match=verify_check(ctx,c)
+            if guided and selected and c.role==node: print(f'  {rid} {c.title}')
+            match=check_on_node(ctx,c,node) if selected else Result('skipped','Выбран другой этап.')
+            if guided and selected and c.role==node:
                 print('     '+LABELS[match.status]+': '+clean(match.note,550))
-                if c.proof and match.status!='ok': print('     '+c.proof)
+            note=match.note
+            if c.proof and match.status not in ('ok','skipped'): note+=' '+c.proof
             rows.append({'id':rid,'stage':stage,'role':c.role,'title':c.title,'status':match.status,
-                         'note':clean(match.note,550),'observed':now().isoformat(timespec='seconds')})
+                         'note':clean(note,700),'observed':now().isoformat(timespec='seconds')})
     theory=None
     if a.theory and interactive:
         print('\nОтвет на теорию: '+get_theory(a.subject,a.ticket))
         entry=manual_entry()
         if entry: theory={'status':entry[0],'note':entry[1]}
     remaining=[r for r in rows if r['status'] in ('pending','other','fail')]
-    if remaining and interactive:
+    if remaining and guided:
         choice=ask('\nОтметить результаты демонстрации: 1 — на этом узле, 2 — на всех, Enter — сохранить отчёт: ')
         if choice in ('1','2'):
             by_id={row_id(c,i):c for i,c in enumerate(checks)}
             for r in remaining:
-                if choice=='1' and r['role']!=a.node: continue
+                if choice=='1' and r['role']!=node: continue
                 c=by_id[r['id']]
                 print(f'  {r["id"]} [{ROLES[c.role]}] {c.title}')
                 print('    '+(c.proof or 'Покажите результат, описанный в пункте.'))
@@ -2422,9 +2462,12 @@ def cli():
                 if m:
                     r['note']=clean(m[1]+f' [До показа: {LABELS[r["status"]]}. {r["note"]}]',700)
                     r['status']=m[0];r['observed']=now().isoformat(timespec='seconds')
-    others=list(dict.fromkeys(r['role'] for r in rows if r['status']=='other'))
-    if others: print('Остались проверки на узлах: '+', '.join(f'{ROLES[x]} (--node {x})' for x in others)+'.')
-    return finish(make_report(a.subject,a.ticket,student,a.node,rows,theory),a)
+    doc=make_report(a.subject,a.ticket,student,node,rows,theory)
+    doc.update(hostname=hostname,role_info=role_info)
+    code=finish(doc,a)
+    if not guided and any(r['status']=='pending' for r in rows):
+        print('Чтобы уточнить роль или параметры в терминале, добавьте --guided к команде запуска.')
+    return code
 
 
 if __name__=='__main__':
