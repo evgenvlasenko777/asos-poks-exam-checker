@@ -188,15 +188,18 @@ class Measurements(unittest.TestCase):
             self.assertEqual(exam.probe_ospf(self.ctx,area0=True,md5=True).status,'pending')
 
     def test_nfs_access_requires_target_mount(self):
-        nfs={'target':'/mnt/share','source':'10.7.0.2:/srv/shared','fstype':'nfs4','options':'rw'}
-        def mount(path):
-            p=Path(path)
-            return p,nfs if p.is_relative_to('/mnt/share') else {'target':'/','fstype':'ext4'}
-        with patch.object(exam,'mount',side_effect=mount),patch.object(exam.os,'getuid',return_value=1000):
-            self.assertEqual(exam.probe_access(self.ctx,'/tmp/test',nfs_mount='/mnt/share').status,'fail')
-            self.assertEqual(exam.probe_access(self.ctx,'/mnt/share/meta',nfs_mount='/mnt/share').status,'fail')
-            nfs['options']='ro'
-            self.assertIn('только для чтения',exam.probe_access(self.ctx,'/mnt/share/meta',nfs_mount='/mnt/share').note)
+        with tempfile.TemporaryDirectory() as d:
+            share=Path(d)/'share'; share.mkdir()
+            work=share/'work'; work.touch()
+            nfs={'target':str(share),'source':'10.7.0.2:/srv/shared','fstype':'nfs4','options':'rw'}
+            def mount(path):
+                p=Path(path)
+                return p,nfs if p.is_relative_to(share) else {'target':'/','fstype':'ext4'}
+            with patch.object(exam,'mount',side_effect=mount),patch.object(exam.os,'getuid',return_value=1000),patch.object(exam.os,'access',return_value=True):
+                self.assertEqual(exam.probe_access(self.ctx,str(Path(d)/'elsewhere'),nfs_mount=str(share)).status,'fail')
+                self.assertEqual(exam.probe_access(self.ctx,str(work),nfs_mount=str(share)).status,'ok')
+                nfs['options']='ro'
+                self.assertIn('только для чтения',exam.probe_access(self.ctx,str(work),nfs_mount=str(share)).note)
 
     def test_dhcp_server_matches_mac_and_address(self):
         with tempfile.TemporaryDirectory() as d:
