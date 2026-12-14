@@ -34,7 +34,7 @@ from urllib.parse import urljoin, urlsplit
 from xml.etree import ElementTree
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-VERSION = '1.1'
+VERSION = '1.2'
 SUBJECTS = {'asos': 'АСОС, МДК 02.01', 'poks': 'ПОКС, МДК 02.02'}
 ROLES = {'srv':'сервер', 'client':'клиент', 'srv1':'SRV-1', 'srv2':'SRV-2',
          'pc1':'PC-1', 'pc2':'PC-2', 'rtr1':'RTR-1', 'rtr2':'RTR-2', 'fw1':'FW-1',
@@ -42,11 +42,13 @@ ROLES = {'srv':'сервер', 'client':'клиент', 'srv1':'SRV-1', 'srv2':'
          'limited':'ограниченный клиент', 'local':'узел с результатом'}
 GOOD = {'ok', 'manual_ok'}
 BAD = {'fail', 'manual_fail'}
+DEMO_PROBES = {'manual','ansible_recap'}
 LABELS = {'ok':'ПОДТВЕРЖДЕНО', 'fail':'НЕ ПРОШЛО', 'pending':'НЕ ПРОВЕРЕНО',
           'manual_ok':'ПОДТВЕРЖДЕНО ВРУЧНУЮ', 'manual_fail':'НЕ ВЫПОЛНЕНО ПО ДЕМОНСТРАЦИИ',
           'other':'НЕ ПРОВЕРЕНО: ДРУГОЙ УЗЕЛ', 'skipped':'ПРОПУЩЕНО'}
 BIN_PATH = '/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin'
 NET_TIMEOUT = 3.0
+SSH_VERSION = re.compile(rb'(?m)^SSH-(?:2\.0|1\.99)-[!-~][ -~]{0,242}\r?\n')
 DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
 PRIVATE_NETS = tuple(ipaddress.ip_network(n) for n in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','169.254.0.0/16','127.0.0.0/8','fc00::/7','fe80::/10','::1/128'))
 
@@ -57,6 +59,7 @@ class Pending(Exception):
 class Result:
     status: str
     note: str
+    evidence: dict | None = None
 
 
 def result(ok, yes, no):
@@ -355,12 +358,21 @@ def probe_distinct(ctx, first, second, third=''):
 
 
 def probe_service(ctx, units=(), procs=()):
-    for unit in units:
-        if active_unit(unit):
-            return Result('ok', f'Служба {unit} активна.')
+    seen=[]
+    if binary('systemctl'):
+        for unit in units:
+            p=call('systemctl','show','--property=LoadState,ActiveState,SubState,MainPID','--',unit,timeout=3.0)
+            props=dict(line.split('=',1) for line in p.stdout.splitlines() if '=' in line)
+            if p.returncode or props.get('LoadState')=='not-found': continue
+            state=props.get('ActiveState','?'); sub=props.get('SubState','?'); pid=props.get('MainPID','0')
+            seen.append(f'{unit}: {state}/{sub}')
+            if state=='active' and sub=='running' and pid.isdecimal() and int(pid)>0:
+                return Result('ok',f'{unit}: active/running, PID {pid}.')
     for name, av in running_processes():
         if process_matches(name,av,procs):
             return Result('ok', f'Обнаружен работающий процесс {clean(name,50)}.')
+    if seen:
+        return Result('fail',clean('; '.join(seen))+'. Работающий процесс службы не подтверждён.')
     return Result('fail','Указанная служба или её процесс на выбранном узле не обнаружены.')
 
 
@@ -372,27 +384,54 @@ def probe_ping(ctx, host):
     return Result('ok',f'Тестовый ICMP-запрос к {ip} получил ответ.')
 
 
-def probe_tcp(ctx, host, port, ssh=False, blocked=False):
-    target = hostport(host,portnum(port))
+def route_source(ip):
+    # Read the kernel route for one explicitly identified endpoint.
     try:
-        with connect(host,port) as s:
-            if blocked:
-                return Result('fail',f'TCP-соединение с {target} установилось с этого узла.')
-            if ssh:
-                data=b''
-                while len(data)<1024 and not re.search(rb'(?m)^SSH-(?:2\.0|1\.99)-',data):
-                    b=s.recv(512)
-                    if not b: break
-                    data+=b
-                if not re.search(rb'(?m)^SSH-(?:2\.0|1\.99)-',data):
-                    return Result('fail', f'{target}: TCP доступен, приветствие SSH не получено.')
-        return Result('ok',f'{target}: ' + ('узел ответил приветствием SSH; вход отдельно' if ssh else 'TCP-соединение установилось'))
-    except (TimeoutError, ConnectionRefusedError):
-        if blocked:
-            return Result('ok',f'{target}: TCP-соединение с этого узла не установилось. Сверьте с успешным доступом с разрешённого узла.')
-        return Result('fail',f'{target}: соединение отклонено или истекло время ожидания.')
-    except OSError:
+        routes=as_json(output('ip','-j','route','get',ip))
+        if len(routes)==1:
+            val=routes[0].get('prefsrc') or routes[0].get('src')
+            if val and lab_ip(val): return addr(val)
+    except (Pending,ValueError,TypeError,KeyError): pass
+    return ''
+
+
+def probe_tcp(ctx, host, port, ssh=False, blocked=False):
+    port=portnum(port)
+    ips=resolve(host)
+    if blocked and len(ips)!=1:
+        return pending('У имени несколько адресов. Укажите один IP для сопоставления доступа с двух ВМ.')
+    last=None
+    for ip in ips[:3]:
+        target=hostport(ip,port)
+        try:
+            with connect(ip,port) as sock:
+                source=addr(sock.getsockname()[0])
+                evidence={'kind':'tcp','outcome':'open','ip':ip,'port':port,'source':source}
+                if blocked:
+                    return Result('fail',f'{target}: TCP-соединение установилось с ограниченного узла.',evidence)
+                if ssh:
+                    banner=b''
+                    while len(banner)<1024 and not SSH_VERSION.search(banner):
+                        part=sock.recv(512)
+                        if not part: break
+                        banner+=part
+                    if not SSH_VERSION.search(banner):
+                        return Result('fail',f'{target}: TCP открыт, но приветствие SSH не получено.',evidence)
+                desc='получено приветствие SSH' if ssh else 'TCP-соединение установилось'
+                return Result('ok',f'{target}: {desc}; исходный адрес {source}.',evidence)
+        except OSError as e:
+            last=e
+    if not isinstance(last,(TimeoutError,ConnectionRefusedError)):
         return pending(f'{target}: соединение не проверено. Проверьте маршрут и адрес.')
+    outcome='refused' if isinstance(last,ConnectionRefusedError) else 'timeout'
+    detail='отказ в соединении' if outcome=='refused' else 'тайм-аут'
+    if not blocked:
+        return Result('fail',f'{target}: {detail}' + (' либо не получено приветствие SSH.' if ssh else '.'))
+    # A timeout or a TCP reset does not identify which device refused traffic.
+    source=route_source(ip)
+    evidence={'kind':'tcp','outcome':outcome,'ip':ip,'port':port,'source':source}
+    note=f'{target}: {detail}' + (f', исходный адрес {source}' if source else '')
+    return Result('pending',note+'. Нужен свежий отчёт с успешным доступом к тому же IP и порту с разрешённой ВМ.',evidence)
 
 
 class VisibleText(html.parser.HTMLParser):
@@ -504,6 +543,7 @@ def visible(body, headers):
 
 def probe_http(ctx, url, marker='', address='', ca='', https=False, site='', port=0, mode='ok', custom=False):
     u,h,p=parse_url(url)
+    endpoint=hostport(h,p)
     if https and u.scheme!='https':
         return Result('fail','Для этого пункта требуется HTTPS.')
     if site and h!=dnsname(site):
@@ -513,30 +553,34 @@ def probe_http(ctx, url, marker='', address='', ca='', https=False, site='', por
     try:
         code,headers,body=http_get(url,address,ca,mode=='ok')
     except ssl.SSLCertVerificationError:
-        return pending('TLS не прошёл проверку имени, срока или цепочки доверия. Укажите учебный CA (PEM) или покажите доверие в браузере.')
+        return pending(f'{endpoint}: TLS не прошёл проверку имени, срока или цепочки доверия. Укажите учебный CA (PEM) или покажите доверие в браузере.')
     except ssl.SSLError:
         return Result('fail','TLS-соединение с указанным узлом не установилось.')
     except (OSError,http.client.HTTPException):
         return Result('fail','Страница по указанному адресу не ответила на HTTP(S)-запрос с этого узла.')
     if mode=='basic_challenge':
-        ok=code==401 and bool(re.search(r'\bBasic\b', headers.get('www-authenticate',''), re.I))
-        return result(ok,'Получен HTTP 401 с запросом Basic Authentication без учётных данных.',f'Получен HTTP {code}; запрос Basic Authentication не подтверждён.')
+        raw=headers.get('www-authenticate','')
+        challenge=re.sub(r'"(?:\\.|[^"\\])*"','""',raw)
+        ok=code==401 and bool(re.search(r'(?:^|,)\s*Basic(?:\s|$)',challenge,re.I))
+        return result(ok,f'{endpoint}: HTTP 401, запрошена схема Basic.',f'{endpoint}: HTTP {code}; запрос Basic Authentication не подтверждён.')
     if mode=='https_redirect':
         lu,lh,_=parse_url(urljoin(url,headers['location'])) if headers.get('location') else (None,None,None)
         ok=code in (301,302,303,307,308) and lu is not None and lu.scheme=='https' and lh==h
         return result(ok,f'HTTP {code} перенаправляет на HTTPS того же сайта.',f'HTTP {code}: перенаправление на HTTPS того же сайта не подтверждено.')
     if not 200<=code<300:
-        return Result('fail',f'Получен HTTP {code}; успешный ответ приложения не подтверждён.')
+        return Result('fail',f'{endpoint}: HTTP {code}; успешный ответ приложения не подтверждён.')
     page=visible(body,headers)
     if marker and ' '.join(marker.split()).casefold() not in page:
-        return Result('fail',f'Получен HTTP {code}, но указанного текста нет на проверенной странице.')
+        if len(body)>=384_000: return pending(f'{endpoint}: HTTP {code}, текст не найден в проверенной части ответа. Укажите адрес короткой контрольной страницы.')
+        return Result('fail',f'{endpoint}: HTTP {code}, но указанного текста нет на проверенной странице.')
     if custom and not marker and ('welcome to nginx!' in page or 'apache2 debian default page' in page):
         return Result('fail','Открылась стандартная страница сервера. Укажите адрес страницы студента.')
-    return Result('ok',f'HTTP {code}' + (', проверен TLS' if u.scheme=='https' else '') + (', контрольный текст найден.' if marker else ', страница отвечает.'))
+    if custom and not page and not marker: return pending(f'{endpoint}: HTTP {code}, но текст приложения в ответе не найден. Для сайта на JavaScript покажите страницу в браузере.')
+    return Result('ok',f'{endpoint}: HTTP {code}' + (', проверен TLS' if u.scheme=='https' else '') + (', контрольный текст найден.' if marker else ', страница отвечает.'))
 
 
 # Обычные диагностические запросы DNS. Не выполняет перенос зон или подбор имён.
-DNS_TYPES={'A':1,'CNAME':5,'PTR':12,'AAAA':28,'SRV':33}
+DNS_TYPES={'A':1,'NS':2,'CNAME':5,'SOA':6,'PTR':12,'AAAA':28,'SRV':33}
 
 
 def dns_decode(packet, start):
@@ -568,7 +612,7 @@ def exact_read(s,n):
     return bytes(data)
 
 
-def dns_records(packet, txid, name, kind):
+def dns_records(packet, txid, name, kind, authoritative=False):
     rid,flags,qd,an,_,_=struct.unpack_from('!HHHHHH',packet)
     if rid!=txid or not flags&0x8000 or qd!=1:
         raise ValueError('Ответ не соответствует запросу')
@@ -576,6 +620,8 @@ def dns_records(packet, txid, name, kind):
     qt,qc=struct.unpack_from('!HH',packet,pos);pos+=4
     if question!=name or qt!=kind or qc!=1:
         raise ValueError('Вопрос в ответе DNS не совпал')
+    if authoritative and not flags&0x0400:
+        raise Pending(f'{name}: DNS ответил без признака авторитетной зоны (AA=0). Проверьте адрес сервера и зону.')
     if flags&0x000f:
         return flags&0x000f,[]
     answers=[]
@@ -586,21 +632,25 @@ def dns_records(packet, txid, name, kind):
         if end>len(packet): raise ValueError('Короткая запись DNS')
         if rc==1 and rr in (1,28) and rl==(4 if rr==1 else 16):
             answers.append((owner,rr,str(ipaddress.ip_address(packet[pos:end]))))
-        elif rc==1 and rr in (5,12):
+        elif rc==1 and rr in (2,5,12):
             value,after=dns_decode(packet,pos)
             if after<=end: answers.append((owner,rr,value))
         elif rc==1 and rr==33 and rl>=7:
             srv_port=struct.unpack_from('!H',packet,pos+4)[0]
             value,after=dns_decode(packet,pos+6)
             if after<=end: answers.append((owner,rr,(srv_port,value)))
+        elif rc==1 and rr==6:
+            primary,after=dns_decode(packet,pos)
+            _,after=dns_decode(packet,after)
+            if after+20==end: answers.append((owner,rr,(primary,struct.unpack_from('!I',packet,after)[0])))
         pos=end
     return 0,answers
 
 
-def query_dns(host,port,name,typ):
+def query_dns(host,port,name,typ,authoritative=False):
     name=dnsname(name); kind=DNS_TYPES[typ]
     txid=int.from_bytes(os.urandom(2),'big')
-    packet=struct.pack('!HHHHHH',txid,0x0100,1,0,0,0)+b''.join(bytes([len(c)])+c.encode('ascii') for c in name.split('.'))+b'\0'+struct.pack('!HH',kind,1)
+    packet=struct.pack('!HHHHHH',txid,0 if authoritative else 0x0100,1,0,0,0)+b''.join(bytes([len(c)])+c.encode('ascii') for c in name.split('.'))+b'\0'+struct.pack('!HH',kind,1)
     ip=resolve(host)[0]; port=portnum(port)
     try:
         with socket.socket(socket.AF_INET6 if ':' in ip else socket.AF_INET,socket.SOCK_DGRAM) as s:
@@ -610,34 +660,50 @@ def query_dns(host,port,name,typ):
             with connect(ip,port) as s:
                 s.sendall(struct.pack('!H',len(packet))+packet)
                 data=exact_read(s,struct.unpack('!H',exact_read(s,2))[0])
-        return dns_records(data,txid,name,kind)
+        return dns_records(data,txid,name,kind,authoritative)
     except (OSError,ValueError,struct.error) as e:
         raise Pending(f'DNS {hostport(ip,port)} не дал пригодного ответа для {name}') from e
 
 
-def probe_dns(ctx, server, name, expected='', typ='A', port=53, zone=''):
+def probe_dns(ctx, server, name, expected='', typ='A', port=53, zone='', compare=False, authoritative=False):
     qname=ipaddress.ip_address(addr(name)).reverse_pointer if typ=='PTR' else dnsname(name)
     if zone and not qname.endswith('.'+dnsname(zone)):
         return Result('fail',f'Имя должно относиться к зоне {zone}.')
     val=addr(expected) if expected and typ in ('A','AAAA') else dnsname(expected) if expected else None
-    code,records=query_dns(server,port,qname,typ)
+    code,records=query_dns(server,port,qname,typ,authoritative or bool(zone))
     allowed={qname}
     for _ in range(len(records)):
         extended=allowed|{v for n,t,v in records if n in allowed and t==5}
         if extended==allowed: break
         allowed=extended
     values=[v for n,t,v in records if t==DNS_TYPES[typ] and n in (allowed if typ in ('A','AAAA') else {qname})]
+    seen=f'DNS {clean(server,64)}:{port}; {typ} {qname}: '+(clean(', '.join(map(str,values))) or 'ответов нет')+'.'
+    if values and compare and not val: return pending(seen+' Для сопоставления нужен ожидаемый адрес по билету.')
     match=val in values if val is not None else bool(values)
-    return result(match,f'{typ} {qname}: ' + clean(values),f'{typ} {qname}: ожидаемая запись не найдена (код DNS {code}; ответы: {clean(values)}).')
+    return result(match,seen,seen+f' Ожидается {val or "запись"}; код DNS {code}.')
+
+
+def probe_dns_zone(ctx,server,zone,port=53):
+    zone=dnsname(zone)
+    found={}
+    for kind in ('SOA','NS'):
+        code,records=query_dns(server,port,zone,kind,authoritative=True)
+        values=[v for n,t,v in records if n==zone and t==DNS_TYPES[kind]]
+        if not values: return Result('fail',f'Для {zone} у DNS {clean(server,64)} нет авторитетной записи {kind}; код {code}.')
+        found[kind]=values
+    primary,serial=found['SOA'][0]
+    return Result('ok',f'{zone}: авторитетные SOA ({primary}, serial {serial}) и NS ({clean(", ".join(found["NS"]))}).')
 
 
 def probe_resolve(ctx,name,expected):
-    expected=addr(expected); name=dnsname(name)
+    expected=addr(expected) if expected else ''; name=dnsname(name)
     try:
         found={r[4][0] for r in socket.getaddrinfo(name,0,type=socket.SOCK_STREAM)}
     except OSError:
         return Result('fail',f'На этом узле не разрешается {name}.')
-    return result(expected in found,f'Системный резолвер: {name} → {expected}.',f'Системный резолвер не вернул для {name} ожидаемый адрес {expected}.')
+    actual=f'Системный резолвер: {name} → {clean(", ".join(sorted(found)))}.'
+    if not expected: return pending(actual+' Для сопоставления укажите ожидаемый адрес.')
+    return result(expected in found,actual,actual+f' Ожидался {expected}.')
 
 
 def probe_domain_dns(ctx,server,domain):
@@ -668,8 +734,18 @@ def probe_ntp(ctx,host,port=123):
 def probe_chrony(ctx,source):
     expected=set(resolve(source))
     data=output('chronyc','-n','sources',note='chronyc не смог получить состояние синхронизации')
-    selected=[cols[1] for row in data.splitlines() if (cols:=row.split()) and len(cols)>=2 and cols[0] in ('^*','^+','=*','=+')]
-    return result(bool(expected.intersection(selected)),f'Источник {source} выбран или участвует в синхронизации.',f'Узел не синхронизируется с указанным источником {source}.')
+    rows=[cols for row in data.splitlines() if (cols:=row.split()) and len(cols)>=7 and re.fullmatch(r'[\^=#][*+?~x-]',cols[0])]
+    if not rows: return pending('В chronyc нет строк с измерениями времени. Проверьте связь с источником и повторите замер.')
+    selected=[cols for cols in rows if cols[1] in expected and cols[0] in ('^*','^+','=*','=+') and re.fullmatch(r'[0-7]{1,3}',cols[4]) and int(cols[4],8)]
+    if not selected:
+        actual=', '.join(f'{c[1]} ({c[0]})' for c in rows[:8])
+        return Result('fail',f'Источник {clean(source)} не участвует в синхронизации. Наблюдаются: {clean(actual)}.')
+    cols=selected[0]
+    tracking=output('chronyc','-n','tracking',note='Не удалось прочитать состояние часов chrony')
+    leap=re.search(r'(?im)^Leap status\s*:\s*(.+)$',tracking)
+    if not leap or leap[1].strip().casefold() not in ('normal','insert second','delete second'):
+        return pending(f'{cols[1]} выбран, но состояние системных часов по tracking не подтверждено.')
+    return Result('ok',f'chrony: {cols[1]} ({cols[0]}), stratum {cols[2]}, reach {cols[4]}, последний замер: {clean(" ".join(cols[6:]),120)}.')
 
 
 def probe_ntp_access(ctx,client,other):
@@ -684,6 +760,52 @@ def probe_ntp_access(ctx,client,other):
     x,y=permission(a),permission(b)
     return result(x=='allowed' and y=='denied',f'В правилах chrony {a} разрешён, {b} запрещён.','Результат chrony не совпадает с заявленным разделением доступа.')
 
+
+def configured_static_address(interface,ip):
+    # Read only stable configuration. A permanent iproute2 lifetime alone could come from `ip addr add`.
+    def same(value):
+        try: return str(ipaddress.ip_interface(value).ip)==ip
+        except ValueError: return False
+    primary=Path('/etc/network/interfaces')
+    family='inet6' if ':' in ip else 'inet'
+    if primary.is_file():
+        content=read_text(primary,150000)
+        files=[(primary,content)]
+        for line in content.splitlines():
+            parts=line.split('#',1)[0].split()
+            if len(parts)!=2: continue
+            if parts==['source','/etc/network/interfaces.d/*'] or parts==['source-directory','/etc/network/interfaces.d']:
+                for p in sorted(Path('/etc/network/interfaces.d').glob('*'))[:30]:
+                    if p.is_file(): files.append((p,read_text(p,150000)))
+        for path,body in files:
+            stanza=False
+            for line in body.splitlines():
+                parts=line.split('#',1)[0].split()
+                if not parts: continue
+                if parts[0]=='iface': stanza=parts[1:4]==[interface,family,'static']
+                elif parts[0] in ('mapping','source','source-directory','auto','allow-hotplug'): stanza=False
+                elif stanza and parts[0]=='address' and len(parts)>=2 and same(parts[1]): return str(path)
+    if binary('networkctl') and active_unit('systemd-networkd.service'):
+        state=call('networkctl','--no-pager','status',interface,timeout=3.0)
+        m=re.search(r'(?m)^\s*Network File:\s+(/etc/systemd/network/[^\n]+\.network)\s*$',state.stdout)
+        if not state.returncode and m:
+            path=Path(m[1].strip())
+            if path.is_file() and any(same(x.strip()) for x in re.findall(r'(?m)^\s*Address\s*=\s*([^#\n]+)',read_text(path,150000))):
+                return str(path)
+    if binary('nmcli') and active_unit('NetworkManager.service'):
+        act=call('nmcli','-t','-f','UUID,DEVICE','connection','show','--active',timeout=3.0)
+        for line in act.stdout.splitlines():
+            uuid,_,dev=line.partition(':')
+            if dev!=interface or not re.fullmatch(r'[0-9a-f-]{36}',uuid): continue
+            files=call('nmcli','-t','-f','UUID,FILENAME','connection','show',timeout=3.0)
+            path=next((x.split(':',1)[1] for x in files.stdout.splitlines() if x.startswith(uuid+':/etc/NetworkManager/system-connections/')),'')
+            group='ipv6' if family=='inet6' else 'ipv4'
+            fields=call('nmcli','-g',f'{group}.method,{group}.addresses','connection','show','uuid',uuid,timeout=3.0).stdout.splitlines()
+            if path and Path(path).is_file() and len(fields)>=2 and fields[0]=='manual' and any(same(v.strip()) for v in fields[1].replace('\\:',':').split(',')):
+                return path
+    return ''
+
+
 def probe_ip(ctx, address='', interface='', static=False):
     interfaces=machine_addresses()
     if interface:
@@ -694,11 +816,15 @@ def probe_ip(ctx, address='', interface='', static=False):
     if not addresses:
         return Result('fail','На указанном интерфейсе нужный сетевой адрес не найден.')
     if static:
-        candidates=[(n,a) for n,a in addresses if not a.get('dynamic') and a.get('valid_life_time') in (4294967295,'forever')]
+        candidates=[(n,a) for n,a in addresses if not (a.get('dynamic') or 'dynamic' in a.get('flags',())) and a.get('valid_life_time') in (4294967295,'forever')]
         if not candidates:
-            return pending('Адрес есть, но постоянную настройку по состоянию интерфейса подтвердить не удалось.')
+            return pending('Адрес есть, но имеющиеся признаки не подтверждают статическое назначение.')
+        for n,a in candidates:
+            config=configured_static_address(iface_name(n),a['local'])
+            if config:
+                return Result('ok',f'{n}: {a["local"]}/{a["prefixlen"]}; адрес совпадает с постоянной настройкой в {clean(config)}.')
         n,a=candidates[0]
-        return Result('ok',f'На {n} есть адрес {a["local"]}/{a["prefixlen"]} без срока аренды. Сохранение после перезапуска можно показать отдельно.')
+        return pending(f'{n}: {a["local"]}/{a["prefixlen"]}, срок действия не ограничен. Сохранённая настройка не подтверждена; покажите способ настройки интерфейса.')
     n,a=addresses[0]
     return Result('ok',f'{n}: {a["local"]}/{a["prefixlen"]}.')
 
@@ -723,7 +849,32 @@ def dhcp_data(interface):
     return '\n'.join(body)
 
 
-def probe_dhcp(ctx,interface='',expected='',dns='',router=''):
+def isc_lease_end(value):
+    if value.strip()=='never': return True
+    m=re.fullmatch(r'\d\s+(\d{4}/\d\d/\d\d\s+\d\d:\d\d:\d\d)',value.strip())
+    if not m: return False
+    try: stamp=datetime.strptime(m[1],'%Y/%m/%d %H:%M:%S').replace(tzinfo=timezone.utc)
+    except ValueError: return False
+    return stamp>datetime.now(timezone.utc)
+
+
+def client_isc_lease(interface,ip):
+    paths=[Path('/var/lib/dhcp')/f'dhclient.{interface}.leases',Path('/var/lib/dhcp/dhclient.leases')]
+    for path in paths:
+        if not path.is_file(): continue
+        content=read_text(path,400_000,tail=True)
+        for lease in reversed(re.findall(r'(?ms)^\s*lease\s*\{(.*?)^\s*\}',content)):
+            if not re.search(r'(?m)^\s*interface\s+"'+re.escape(interface)+r'"\s*;',lease): continue
+            m=re.search(r'(?m)^\s*fixed-address\s+(\S+)\s*;',lease)
+            if not m or m[1]!=ip: break
+            end=re.search(r'(?m)^\s*expire\s+([^;]+);',lease)
+            if not end or not isc_lease_end(end[1]): break
+            values=re.findall(r'(?m)^\s*option\s+(domain-name-servers|routers)\s+([^;]+);',lease)
+            return '\n'.join(k.replace('-','_')+'='+v for k,v in values)
+    return ''
+
+
+def probe_dhcp(ctx,interface='',expected='',dns='',router='',prefix=0):
     if expected: expected=addr(expected)
     candidates=[]
     for link in machine_addresses():
@@ -735,12 +886,17 @@ def probe_dhcp(ctx,interface='',expected='',dns='',router=''):
             lease=dhcp_data(iface_name(name))
             leased=bool(re.search(r'(?im)^(?:ADDRESS|ip_address)\s*=\s*'+re.escape(a['local'])+r'\s*$',lease))
             dynamic=bool(a.get('dynamic') or 'dynamic' in a.get('flags',()))
+            if dynamic and dns and not re.search(r'(?im)^(?:DNS|domain_name_servers)\s*=',lease):
+                try: lease+='\n'+client_isc_lease(name,a['local'])
+                except (OSError,Pending): pass
             candidates.append((dynamic or leased,name,a,lease))
     if not candidates:
         return Result('fail','На клиенте не найден ожидаемый IPv4-адрес.')
     status,name,a,lease=max(candidates,key=lambda x:x[0])
     if not status:
         return pending(f'{a["local"]} назначен, но динамическую аренду не удалось подтвердить. Покажите сведения DHCP-клиента.')
+    if prefix and a.get('prefixlen')!=prefix:
+        return Result('fail',f'Аренда {a["local"]}/{a.get("prefixlen")} на {name}; ожидалась длина префикса /{prefix}.')
     if dns:
         dns=addr(dns)
         lines=re.findall(r'(?im)^(?:DNS|domain_name_servers)\s*=\s*(.*?)\s*$',lease)
@@ -753,27 +909,81 @@ def probe_dhcp(ctx,interface='',expected='',dns='',router=''):
         routes=as_json(output('ip','-j','route','show','default'))
         if not any(r.get('gateway')==router and r.get('dev')==name for r in routes):
             return Result('fail',f'Клиент не использует ожидаемый шлюз {router} на {name}.')
-    return Result('ok',f'Динамический адрес {a["local"]}/{a["prefixlen"]} на {name}' + (f', DHCP DNS {dns}' if dns else '') + '.')
+    return Result('ok',f'Динамический адрес {a["local"]}/{a["prefixlen"]} на {name}' + (f', DHCP DNS {dns}' if dns else '') + (f', шлюз {router}' if router else '') + '.')
+
+
+def probe_dhcp_server(ctx,ip='',mac='',leases=''):
+    daemon=probe_service(ctx,('dnsmasq.service','isc-dhcp-server.service','dhcpd.service'),('dnsmasq','dhcpd'))
+    if daemon.status!='ok': return pending('Не определена активная служба dnsmasq или ISC DHCP по системным данным.')
+    listeners=output('ss','-H','-u','-l','-n','sport = :67',note='Не удалось проверить локальный порт DHCP UDP/67')
+    if not listeners.strip(): return Result('fail',daemon.note+' Локальный UDP/67 не прослушивается.')
+    if not ip: return Result('ok',daemon.note+' Есть слушающий UDP/67.')
+    ip=addr(ip); mac=mac.casefold().replace('-',':')
+    if not re.fullmatch(r'(?:[0-9a-f]{2}:){5}[0-9a-f]{2}',mac):
+        return pending(f'{daemon.note} Для сопоставления аренды {ip} укажите MAC клиента (--set client_mac=…).')
+    paths=[Path(leases).expanduser()] if leases else [Path('/var/lib/misc/dnsmasq.leases'),Path('/var/lib/dhcp/dhcpd.leases')]
+    for path in paths:
+        if not path.is_file(): continue
+        try: data=read_text(path,800_000,tail=True)
+        except (OSError,Pending): continue
+        for row in data.splitlines():
+            parts=row.split()
+            if len(parts)>=3 and parts[0].isdecimal() and parts[2]==ip and parts[1].casefold()==mac:
+                expiry=int(parts[0])
+                if expiry==0 or expiry>datetime.now(timezone.utc).timestamp():
+                    return Result('ok',f'В {path.name} есть действующая аренда {ip} для {mac}.')
+        blocks=re.findall(r'(?ms)^\s*lease\s+'+re.escape(ip)+r'\s*\{(.*?)^\s*\}',data)
+        if blocks:
+            last=blocks[-1]
+            who=re.search(r'(?im)^\s*hardware ethernet\s+([^;]+);',last)
+            end=re.search(r'(?im)^\s*ends\s+([^;]+);',last)
+            if who and who[1].strip().casefold()==mac and end and isc_lease_end(end[1]) and re.search(r'(?im)^\s*binding state active\s*;',last):
+                return Result('ok',f'В {path.name} есть активная аренда {ip} для {mac}.')
+    return pending(f'Активная аренда {ip} для {mac} не найдена в доступных файлах. Укажите файл через --set dhcp_leases=… или покажите выдачу на сервере.')
 
 
 def probe_ospf(ctx, routes=False, area0=False, md5=False, interface=''):
-    if md5:
-        suffix=' '+iface_name(interface) if interface else ''
-        info=output('vtysh','-c','show ip ospf interface'+suffix)
-        if not re.search(r'(?im)\bmessage[ -]digest authentication (?:is )?enabled\b|\bauthentication type\s*:?\s*(?:md5|message digest)\b',info):
-            return pending('MD5 не подтверждён выводом FRR. Покажите режим аутентификации на интерфейсе и соседство Full.')
-        return Result('ok','FRR сообщает об аутентификации Message Digest на интерфейсе.')
+    interface=iface_name(interface) if interface else ''
     info=output('vtysh','-c','show ip ospf neighbor')
-    if not re.search(r'(?im)\bFull\s*(?:/|\s|$)',info):
+    neighbors=[]
+    ip4=r'\d{1,3}(?:\.\d{1,3}){3}'
+    for line in info.splitlines():
+        m=re.match(rf'^\s*({ip4})\s+\d+\s+(Full(?:/\S+)?)\s+(.+)$',line,re.I)
+        if not m: continue
+        dev=re.search(rf'(?:^|\s){ip4}\s+([A-Za-z0-9_.-]+)(?=[:\s]|$)',m[3])
+        neighbors.append((m[1],dev[1] if dev else ''))
+    if not neighbors:
+        if re.search(r'(?im)\bFull\s*(?:/|\s|$)',info):
+            return pending('FRR показывает Full, но не удалось надёжно сопоставить соседа с интерфейсом.')
         return Result('fail','Не найдено соседство OSPF в состоянии Full.')
-    if area0:
-        if not re.search(r'(?im)\bArea\s+(?:0\.0\.0\.0|0)\b',output('vtysh','-c','show ip ospf interface')):
-            return pending('Соседство Full обнаружено, область 0 по выводу FRR не подтверждена.')
+    if interface:
+        neighbors=[(n,d) for n,d in neighbors if d==interface]
+        if not neighbors: return Result('fail',f'На {interface} нет подтверждённого соседа Full.')
+    if area0 or md5:
+        suffix=' '+interface if interface else ''
+        status=output('vtysh','-c','show ip ospf interface'+suffix)
+        blocks=re.split(r'(?m)^([A-Za-z0-9_.-]+) is (?:up|down)\b',status)
+        interfaces=dict(zip(blocks[1::2],blocks[2::2]))
+        valid=set()
+        for dev,block in interfaces.items():
+            if area0 and not re.search(r'(?im)\bArea\s+(?:0\.0\.0\.0|0)(?=[\s,]|$)',block): continue
+            if md5 and not re.search(r'(?im)\bmessage[ -]digest authentication (?:is )?enabled\b|\bauthentication type\s*:?\s*(?:md5|message digest)\b',block): continue
+            valid.add(dev)
+        neighbors=[(n,d) for n,d in neighbors if d in valid]
+        if not neighbors:
+            detail='Message Digest' if md5 else 'область 0'
+            return pending(f'Найдено соседство Full, но {detail} на том же интерфейсе не подтверждено.')
+    learned=[]
     if routes:
         table=output('vtysh','-c','show ip route ospf')
-        if not re.search(r'(?m)^\s*O(?:[>*]+|\s)+(?:IA\s+|E[12]\s+|N[12]\s+)?\d',table):
+        learned=re.findall(rf'(?m)^\s*O[>*\s]+(?:IA\s+|E[12]\s+|N[12]\s+)?({ip4}/\d{{1,2}})\b',table)
+        if not learned:
             return Result('fail','Соседство Full есть, но маршруты OSPF не найдены в выводе FRR.')
-    return Result('ok','Есть соседство Full' + (' и маршруты OSPF' if routes else '') + (' в области 0' if area0 else '') + '.')
+    desc='Соседи Full: '+clean(', '.join(f'{n} ({d or "интерфейс не указан"})' for n,d in neighbors))+'.'
+    if md5: desc+=' Message Digest включён на том же интерфейсе.'
+    if area0: desc+=' Подтверждена область 0.'
+    if learned: desc+=f' Маршрутов OSPF: {len(set(learned))}; примеры: '+clean(', '.join(dict.fromkeys(learned)),140)+'.'
+    return Result('ok',desc)
 
 
 def probe_tunnel(ctx,kind,address='',prefix=0,peer='',dest=''):
@@ -818,6 +1028,7 @@ def probe_sshd(ctx,case,user='',client_addr='',local_port=22):
     arguments=['-T']
     if client_addr:
         a=addr(client_addr)
+        if case=='keys' and not user: user='root'
         if not re.fullmatch(r'[A-Za-z0-9._-]+',user): raise Pending('Нужно локальное имя SSH-пользователя')
         arguments+=['-C',f'user={user},host={a},addr={a},lport={portnum(local_port)}']
     config=output('sshd',*arguments,note='sshd -T недоступен. Запустите проверку на SSH-сервере с правами чтения его настроек.')
@@ -827,15 +1038,28 @@ def probe_sshd(ctx,case,user='',client_addr='',local_port=22):
         if len(words)==2: vals.setdefault(words[0].lower(),[]).append(words[1])
     first=lambda key: vals.get(key,[''])[0]
     if case=='keys':
-        ok=first('pubkeyauthentication')=='yes' and first('permitrootlogin') in ('no','prohibit-password','without-password','forced-commands-only')
-        return result(ok,'В итоговых настройках разрешены ключи, парольный вход root запрещён.','Итоговые параметры PubkeyAuthentication и PermitRootLogin не подтверждают условие.')
+        pub,root=first('pubkeyauthentication'),first('permitrootlogin')
+        pwd,kbd=first('passwordauthentication'),first('kbdinteractiveauthentication')
+        desc=f'Эффективные параметры SSH: PubkeyAuthentication={pub}, PermitRootLogin={root}, PasswordAuthentication={pwd}, KbdInteractiveAuthentication={kbd}.'
+        if not pub or not root: return pending('В выводе sshd -T отсутствуют необходимые параметры.')
+        keys=pub in ('yes','unbound','host-bound')
+        protected=root in ('no','prohibit-password','without-password','forced-commands-only') or root=='yes' and pwd==kbd=='no'
+        return result(keys and protected,desc,desc+' Условие доступа по ключу и отказа root по паролю не подтверждено.')
     if case=='netuser':
         allowed=' '.join(vals.get('allowusers',[])).split()
         if not allowed or any(x.split('@',1)[0]!='netuser' for x in allowed):
             return pending('AllowUsers не подтверждает вход только netuser. Если используются группы или Match, покажите рабочее правило и отказ другому пользователю.')
-        b=first('banner')
-        valid=bool(b and b!='none' and Path(b).is_file() and Path(b).stat().st_size>0)
-        return result(first('maxauthtries')=='2' and valid,'AllowUsers допускает netuser, MaxAuthTries=2, файл баннера непустой.','Ожидались две попытки и непустой файл баннера.')
+        b=first('banner'); tries=first('maxauthtries')
+        if tries!='2' or b in ('','none'):
+            return Result('fail',f'AllowUsers ограничен netuser, MaxAuthTries={tries or "неизвестно"}; '+('баннер задан.' if b not in ('','none') else 'баннер не задан.'))
+        banner=Path(b)
+        if not banner.is_absolute() or not banner.is_file() or banner.stat().st_size<=0:
+            return Result('fail','Указанный в действующей конфигурации файл баннера отсутствует или пуст.')
+        ports=set(vals.get('port',[]))
+        # A listener can be inherited through ssh.socket or configured by the service.
+        if str(portnum(local_port)) not in ports:
+            return pending(f'AllowUsers и две попытки подтверждены, баннер непустой. sshd -T показывает порты {clean(", ".join(sorted(ports))) or "неизвестно"}, проверьте фактический порт {local_port} с PC-1 и настройки службы.')
+        return Result('ok',f'Port={local_port}, AllowUsers допускает только netuser, MaxAuthTries=2, файл баннера непустой.')
     raise ValueError('Неизвестный режим SSH')
 
 
@@ -860,6 +1084,11 @@ def probe_fail2ban(ctx,jail='',tries=0,seconds=0):
     if (tries and settings['maxretry']!=tries) or (seconds and settings['bantime']!=seconds):
         return Result('fail',info+' Значения не совпадают с билетом.')
     if settings['maxretry']<=0 or settings['bantime']<=0: return pending(info+' Покажите временную блокировку по билету.')
+    status=call('fail2ban-client','status',jail)
+    if not status.returncode:
+        ban=re.search(r'(?im)Currently banned:\s*(\d+)',status.stdout)
+        total=re.search(r'(?im)Total banned:\s*(\d+)',status.stdout)
+        if ban and total: info+=f' Сейчас заблокировано: {ban[1]}; всего по jail: {total[1]}.'
     return Result('ok',info+' Срабатывание проверяется демонстрацией.')
 
 
@@ -982,11 +1211,21 @@ def probe_acl(ctx,path,default=True):
     return result(ok,'В ACL найдены именованные пользователь и группа, маска и ACL по умолчанию.','Именованные записи, маска или наследуемая ACL не подтверждены.')
 
 
-def probe_identity(ctx,user,group='',uid='',gid='',nologin=False,session=False):
+def probe_identity(ctx,user,group='',uid='',gid='',nologin=False,session=False,domain=False):
     user=account(user)
     p=call('getent','passwd',user)
     row=p.stdout.strip().split(':')
     if p.returncode or len(row)!=7: return Result('fail','Указанная учётная запись не разрешается в NSS на этом узле.')
+    provider=''
+    if domain:
+        for service in ('sss','winbind'):
+            lookup=call('getent','-s',service,'passwd',user,timeout=3.0)
+            domain_row=lookup.stdout.strip().split(':')
+            if lookup.returncode==0 and len(domain_row)==7 and domain_row[2:4]==row[2:4]:
+                provider=service
+                break
+        if not provider:
+            return pending('Учётная запись есть в NSS, но её не подтвердили SSSD или Winbind. Покажите выбранный источник доменных учётных записей.')
     if uid and str(uid)!=row[2]: return Result('fail',f'UID {row[2]} не совпадает с исходным UID {uid}.')
     if gid and str(gid)!=row[3]: return Result('fail',f'GID {row[3]} не совпадает с исходным GID {gid}.')
     if group:
@@ -1000,15 +1239,22 @@ def probe_identity(ctx,user,group='',uid='',gid='',nologin=False,session=False):
     if session:
         if str(os.getuid())!=row[2] or not Path(row[5]).is_dir() or not os.access(row[5],os.R_OK|os.X_OK):
             return pending('Запустите проверку в обычной сессии именно проверяемого пользователя и откройте его домашний каталог.')
-    return Result('ok',f'Учётная запись найдена: UID {row[2]}, GID {row[3]}' + (', группа подтверждена' if group else '') + (', проверен каталог пользователя текущего сеанса' if session else '') + (', оболочка неинтерактивная' if nologin else '') + '.')
+    return Result('ok',f'Учётная запись найдена: UID {row[2]}, GID {row[3]}' + (f', источник NSS: {provider}' if provider else '') + (', группа подтверждена' if group else '') + (', проверен каталог пользователя текущего сеанса' if session else '') + (', оболочка неинтерактивная' if nologin else '') + '.')
 
 
-def probe_access(ctx,path,write=True):
+def probe_access(ctx,path,write=True,nfs_mount=''):
     p=Path(path).expanduser()
     if os.getuid()==0:
         return pending('Проверку доступа запустите в сеансе обычного пользователя; права root её искажают.')
+    if nfs_mount:
+        base,m=mount(nfs_mount); p,actual=mount(path)
+        if (not str(m.get('fstype','')).startswith('nfs') or not p.is_relative_to(base)
+            or any(m.get(k)!=actual.get(k) for k in ('target','source','fstype'))):
+            return Result('fail','Тестовый путь находится вне проверяемого монтирования NFS.')
+        if write and 'ro' in str(actual.get('options','')).split(','):
+            return Result('fail','Проверяемый NFS-ресурс смонтирован только для чтения.')
     flags=os.R_OK | (os.W_OK if write else 0) | (os.X_OK if p.is_dir() else 0)
-    return result(p.exists() and os.access(p,flags),'Текущий пользователь имеет нужные права доступа по данным ОС.','Текущему пользователю не хватает прав на указанный путь.')
+    return result(p.exists() and os.access(p,flags),f'UID {os.getuid()}: ОС разрешает '+('чтение и запись.' if write else 'чтение.'),'Текущему пользователю не хватает прав на указанный путь.')
 
 
 def probe_nfs(ctx,path,export='/srv/shared',auto=False):
@@ -1021,8 +1267,11 @@ def probe_nfs(ctx,path,export='/srv/shared',auto=False):
         f=call('findmnt','--fstab','--json','--output','TARGET,SOURCE,FSTYPE,OPTIONS')
         if not f.returncode:
             entries=as_json(f.stdout).get('filesystems',[])
-            if any(e.get('target')==m['target'] and str(e.get('fstype','')).startswith('nfs') and ('noauto' not in str(e.get('options','')).split(',') or 'x-systemd.automount' in str(e.get('options','')).split(',')) for e in entries):
-                return Result('ok','Активный NFS-ресурс настроен для автоматического монтирования в fstab.')
+            for entry in entries:
+                if entry.get('target')!=m['target'] or entry.get('source')!=share or not str(entry.get('fstype','')).startswith('nfs'): continue
+                opts=str(entry.get('options','')).split(',')
+                if 'noauto' not in opts or 'x-systemd.automount' in opts:
+                    return Result('ok',f'В fstab для {clean(m["target"])} указан действующий экспорт {clean(share)} и включено автомонтирование.')
         if binary('systemd-escape'):
             unit=output('systemd-escape','--path','--suffix=automount','--',m['target']).strip()
             if active_unit(unit): return Result('ok',f'Активен systemd automount для {m["target"]}.')
@@ -1031,7 +1280,8 @@ def probe_nfs(ctx,path,export='/srv/shared',auto=False):
         if any(m['target']==x or m['target'].startswith(x.rstrip('/')+'/') for x in targets if x):
             return Result('ok','Активный NFS-ресурс расположен под точкой автомонтирования autofs.')
         return pending('NFS смонтирован, но способ автоподключения не определён. Покажите автоматическое монтирование.')
-    return Result('ok',f'Смонтирован NFS-ресурс {clean(share)}.')
+    mode='только чтение' if 'ro' in str(m.get('options','')).split(',') else 'чтение и запись по параметрам монтирования'
+    return Result('ok',f'{clean(share)} → {clean(m["target"])}; {m["fstype"]}, {mode}.')
 
 
 def probe_export(ctx,path):
@@ -1044,15 +1294,24 @@ def probe_ldap(ctx,host,base,port=389, replica='', changed_dn=''):
     for name in (base,changed_dn):
         if name and (not re.fullmatch(r'[\w=,.@+ -]{2,400}',name) or '=' not in name):
             raise Pending('Укажите DN каталога/записи (например, dc=college,dc=test)')
-    def search(server,dn,scope):
+    def search(server,dn,scope,attrs):
         endpoint='ldap://'+hostport(resolve(server)[0],portnum(port))
-        return output('ldapsearch','-x','-LLL','-H',endpoint,'-o','ldif-wrap=no','-l','4','-z','120','-b',dn,'-s',scope,'(objectClass=*)','dn','objectClass','ou',timeout=6.0,note='LDAP не даёт выполнить поиск без учётных данных. Покажите поиск под учебным пользователем.')
+        return output('ldapsearch','-x','-LLL','-H',endpoint,'-o','ldif-wrap=no','-l','4','-z','120','-b',dn,'-s',scope,'(objectClass=*)',*attrs,timeout=6.0,note='LDAP не дал выполнить поиск без учётных данных. Покажите результат под учебной записью.')
     if replica:
         if not changed_dn: raise Pending('Нужен DN добавленной или изменённой записи.')
         if resolve(host)[0]==resolve(replica)[0]: raise Pending('Укажите два разных узла.')
-        a,b=(re.search(r'(?im)^dn:{1,2}\s+(.+)$',search(s,changed_dn,'base')) for s in (host,replica))
-        return result(bool(a and b and a[1].casefold()==b[1].casefold()),'Контрольная запись найдена на обоих узлах. Передачу изменения и режим только чтения покажите отдельно.','Контрольную запись не удалось сопоставить между LDAP-узлами.')
-    data=search(host,base,'sub')
+        attrs=('dn','entryUUID','entryCSN')
+        def metadata(server):
+            data=search(server,changed_dn,'base',attrs)
+            return {k.casefold():v.strip() for k,v in re.findall(r'(?im)^(dn|entryUUID|entryCSN):{1,2}\s+([^\n]+)$',data)}
+        a,b=(metadata(node) for node in (host,replica))
+        if not (a.get('dn') and b.get('dn') and a['dn'].casefold()==b['dn'].casefold()):
+            return Result('fail','Контрольную запись не удалось сопоставить между LDAP-узлами.')
+        for key in ('entryuuid','entrycsn'):
+            if not (a.get(key) and b.get(key)): return pending('DN совпадает, но серверы не отдали служебные атрибуты entryUUID и entryCSN.')
+            if a[key]!=b[key]: return Result('fail',f'DN совпадает, но {key} различается. Проверьте происхождение записи и задержку репликации.')
+        return Result('ok','DN, entryUUID и entryCSN контрольной записи совпадают на обоих узлах. Изменение в реальном времени и режим записи проверяются отдельно.')
+    data=search(host,base,'sub',('dn','objectClass','ou'))
     entries=[x for x in re.split(r'\n\s*\n',data) if re.search(r'(?m)^dn:',x)]
     users=sum(bool(re.search(r'(?im)^objectClass:\s*(?:inetOrgPerson|posixAccount|user|organizationalPerson)\s*$',x)) for x in entries)
     groups=sum(bool(re.search(r'(?im)^objectClass:\s*(?:posixGroup|groupOfNames|groupOfUniqueNames|group)\s*$',x)) for x in entries)
@@ -1102,7 +1361,7 @@ def database_query(sql, sock):
 def probe_db(ctx, db='', sock='', check='exists', marker=''):
     if not db:
         d=database_query("SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME NOT IN ('mysql','information_schema','performance_schema','sys');",sock).splitlines()
-        if len(d)!=1: return pending('Укажите имя учебной базы (--set db=…). Автоматический выбор возможен при единственной пользовательской БД.')
+        if len(d)!=1: return pending(f'Видимых пользовательских БД: {len(d)}. Укажите нужную через --set db=….')
         db=d[0]
     sql=sql_value(db); identifier(db)
     n=database_query(f'SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME={sql}',sock).strip()
@@ -1113,15 +1372,15 @@ def probe_db(ctx, db='', sock='', check='exists', marker=''):
     if check=='fk':
         n=database_query(f'SELECT COUNT(*) FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA={sql} AND REFERENCED_TABLE_SCHEMA={sql} AND TABLE_NAME <> REFERENCED_TABLE_NAME;',sock).strip()
         return Result('ok','В базе есть внешний ключ между разными таблицами.') if n.isdigit() and int(n)>0 else pending('Внешний ключ между таблицами не найден. Если связь задана логически, покажите связанные записи.')
-    if len(tables)!=2: return Result('fail',f'В учебной базе {len(tables)} основных таблиц; требуются две.')
+    if len(tables)!=2: return Result('fail',f'В базе {clean(db)} найдено таблиц: {len(tables)}; требуются две.')
     sizes=[]
     for t in tables:
         v=database_query(f'SELECT COUNT(*) FROM (SELECT 1 FROM {identifier(db)}.{identifier(t)} LIMIT 3) AS sample;',sock).strip()
         if not v.isdigit(): return pending('Не удалось посчитать записи в обеих таблицах.')
         sizes.append(int(v))
-    if sizes!=[2,2]:
-        return Result('fail','В таблицах '+', '.join(str(x) if x<3 else '3 или больше' for x in sizes)+' записей, нужно 2 и 2.')
-    if not marker: return Result('ok','Ровно две таблицы, по две записи в каждой.')
+    observation=f'База {clean(db,64)}: '+', '.join(f'{clean(t,64)} — '+(str(n) if n<3 else '3 и более') for t,n in zip(tables,sizes))+'.'
+    if sizes!=[2,2]: return Result('fail',observation+' Нужно по 2 записи.')
+    if not marker: return pending(observation+' Для проверки фамилии укажите --set surname=… или --student с одной фамилией.')
     found=False
     for t in tables:
         cols=database_query(f"SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA={sql} AND TABLE_NAME={sql_value(t)} AND DATA_TYPE IN ('char','varchar','tinytext','text','mediumtext','longtext','enum','set');",sock).splitlines()
@@ -1129,7 +1388,7 @@ def probe_db(ctx, db='', sock='', check='exists', marker=''):
             expr=' OR '.join(f'LOCATE(LOWER({sql_value(marker)}),LOWER(CONVERT({identifier(c)} USING utf8mb4)))>0' for c in cols)
             v=database_query(f'SELECT EXISTS(SELECT 1 FROM {identifier(db)}.{identifier(t)} WHERE {expr});',sock).strip()
             found|=(v=='1')
-    return result(found,'Две таблицы по две записи, в текстовой записи найдена фамилия.','Две таблицы по две записи есть, но указанная фамилия в текстовых полях не найдена.')
+    return result(found,observation+' Фамилия найдена в текстовом поле.',observation+' Указанная фамилия в текстовых полях не найдена.')
 
 
 # Метки Compose: docs.docker.com/reference/compose-file/container-spec/
@@ -1152,17 +1411,19 @@ def containers(ctx, compose, engine):
     if any(not re.fullmatch(r'[a-f0-9]{12,64}',i) for i in ids): raise Pending('Не удалось разобрать список контейнеров.')
     columns=['.State.Running','.Image','.Config.Image','.NetworkSettings.Ports','.Mounts']
     if compose: columns += ['(index .Config.Labels "com.docker.compose.project")',
-                            '(index .Config.Labels "com.docker.compose.service")']
+                            '(index .Config.Labels "com.docker.compose.service")','.NetworkSettings.Networks']
     fmt='\t'.join('{{json '+col+'}}' for col in columns)
+    if compose: fmt+='\t{{if .State.Health}}{{json .State.Health.Status}}{{else}}null{{end}}'
     data=[]
     if ids:
         for line in output(engine,*da,'inspect','--type','container','--format',fmt,*ids).splitlines():
             fields=[as_json(col) for col in line.split('\t')]
-            if len(fields)!=len(columns): raise Pending('Не удалось прочитать параметры локальных контейнеров.')
+            if len(fields)!=len(columns)+int(compose): raise Pending('Не удалось прочитать параметры локальных контейнеров.')
             running,image_id,image,ports,mounts=fields[:5]
-            labels=dict(zip(('com.docker.compose.project','com.docker.compose.service'),fields[5:]))
-            data.append({'State':{'Running':running},'Image':image_id,'Config':{'Image':image,'Labels':labels},
-                         'NetworkSettings':{'Ports':ports},'Mounts':mounts})
+            labels=dict(zip(('com.docker.compose.project','com.docker.compose.service'),fields[5:7]))
+            data.append({'State':{'Running':running,'HealthStatus':fields[8] if compose else None},
+                         'Image':image_id,'Config':{'Image':image,'Labels':labels},
+                         'NetworkSettings':{'Ports':ports,'Networks':fields[7] if compose else {}},'Mounts':mounts})
     ctx.cache[key]=[d for d in data if d.get('State',{}).get('Running')]
     return ctx.cache[key]
 
@@ -1180,23 +1441,52 @@ def probe_compose(ctx,project='',mode='single',db_service='',web_service='',db_d
         return pending('Найдено несколько проектов Compose: '+clean(', '.join(names))+'. Укажите --set project=имя.')
     items=[d for d in data if project and label(d,'project')==project]
     if not items: return Result('fail','Запущенные контейнеры указанного проекта Compose не найдены.')
-    if mode=='single': return Result('ok',f'Compose доступен; проект {clean(project)}: запущено контейнеров {len(items)}.')
-    db_items=[d for d in items if (label(d,'service')==db_service if db_service else 'mariadb' in d.get('Config',{}).get('Image','').casefold())]
-    def publishes(d):
-        return any(isinstance(v,list) and any(str(x.get('HostPort'))==str(port) for x in v) for v in (d.get('NetworkSettings',{}).get('Ports') or {}).values())
+    names=', '.join(sorted({label(d,'service') for d in items if label(d,'service')}))
+    if mode=='single':
+        return Result('ok',f'Compose доступен; проект {clean(project)}: запущено контейнеров {len(items)}; сервисы: {clean(names) or "не указаны"}.')
+    def bindings(containers):
+        return sorted({(int(p['HostPort']),label(d,'service') or 'без метки',str(p.get('HostIp') or '*'))
+                       for d in containers for proto,v in (d['NetworkSettings'].get('Ports') or {}).items()
+                       if proto.endswith('/tcp') and isinstance(v,list)
+                       for p in v if str(p.get('HostPort','')).isdecimal() and 1<=int(p['HostPort'])<=65535})
+    def describe(bound):
+        return clean(', '.join(f'{service} → {hostport(ip,port)}' for port,service,ip in bound),250) or 'нет'
     if mode=='publish':
+        bound=bindings(items)
+        if not bound: return Result('fail','У работающих сервисов проекта нет опубликованных TCP-портов.')
+        seen=f'Проект {clean(project)}; опубликованные TCP-порты: {describe(bound)}.'
+        if not port: return pending(seen+' Укажите, какой порт относится к веб-приложению (--set published_port=…).')
         port=portnum(port)
-        return result(any(publishes(d) for d in items),f'В проекте {project} опубликован порт {port}.','В выбранном проекте не обнаружена публикация указанного порта.')
+        return result(any(p==port for p,_,_ in bound),seen,seen+f' Порт {port} отсутствует.')
+    db_items=[d for d in items if (label(d,'service')==db_service if db_service else 'mariadb' in d.get('Config',{}).get('Image','').casefold())]
     web=[d for d in items if d not in db_items and (not web_service or label(d,'service')==web_service)]
     if len(db_items)!=1:
         return pending('Не удалось однозначно определить MariaDB. Для своего образа укажите имя сервиса (--set db_service=…).')
     if not web: return Result('fail','В том же проекте не найден второй работающий сервис приложения.')
-    if mode=='pair':
-        return Result('ok',f'В Compose-проекте {project} работают сервис MariaDB и второй сервис. Проверка записи в БД выполняется через приложение.')
+    def nets(cont): return set((cont['NetworkSettings'].get('Networks') or {}).keys())-{'host','none'}
+    db=db_items[0]
+    peers=[(d,nets(db)&nets(d)) for d in web if nets(db)&nets(d)]
+    if not peers:
+        return Result('fail',f'Контейнеры работают, но у {clean(label(db,"service"))} и приложения нет общей сети Docker.')
+    if port:
+        port=portnum(port)
+        peers=[(d,n) for d,n in peers if any(p==port for p,_,_ in bindings([d]))]
+        if not peers: return Result('fail',f'У приложения в общей сети с БД не опубликован TCP-порт {port}.')
+    if len(peers)>1:
+        return pending('Несколько сервисов приложения находятся в общей сети с БД. Укажите --set web_service=….')
+    app,shared=peers[0]
+    desc=f'{clean(project)}: {clean(label(app,"service"))} и {clean(label(db,"service"))}; сеть '+clean(', '.join(sorted(shared)))+'.'
+    for cont in (db,app):
+        state=cont['State'].get('HealthStatus')
+        if state=='unhealthy': return Result('fail',desc+f' Healthcheck {clean(label(cont,"service"))}: unhealthy.')
+        if state=='starting': return pending(desc+' Контейнер ещё не прошёл первую проверку готовности.')
+    if mode=='pair': return Result('ok',desc+' Доступ к данным проверяется через приложение.')
     if mode=='persist':
-        mounts=db_items[0].get('Mounts') or []
-        ok=any(m.get('Destination')==db_dir and m.get('Type') in ('volume','bind') and m.get('RW') is True for m in mounts)
-        return result(ok,'Каталог данных MariaDB подключён к постоянному volume или bind mount.','Для каталога данных MariaDB постоянное хранилище не найдено.')
+        mounts=db.get('Mounts') or []
+        match=next((m for m in mounts if m.get('Destination')==db_dir and m.get('Type') in ('volume','bind') and m.get('RW') is True),None)
+        if not match: return Result('fail',desc+f' Для {clean(db_dir)} не найден том или доступный на запись bind mount.')
+        published=f' Публикация: {describe(bindings([app]))}.' if port else ''
+        return Result('ok',desc+f' {clean(db_dir)} подключён как {match["Type"]} с записью.'+published)
     raise ValueError('Неизвестный режим Compose')
 
 
@@ -1487,10 +1777,32 @@ def probe_artifacts(ctx,inventory,playbook):
     # Только наличие материалов: playbook студента не запускается и не импортируется.
     paths=[Path(x).expanduser().resolve() for x in (inventory,playbook)]
     if paths[0]==paths[1]: return Result('fail','Для inventory и playbook указан один файл.')
+    if not paths[1].is_file(): return Result('fail','Для playbook нужен обычный файл.')
     for p in paths:
         if not p.exists() or not (p.is_dir() and any(p.iterdir()) or p.is_file() and p.stat().st_size>0):
             return Result('fail','Один из указанных материалов не найден или пуст.')
     return Result('ok','Указаны существующие inventory и playbook. Результат применения проверяется на целевых узлах или по запуску студента.')
+
+def probe_ansible_recap(ctx,log='',target=''):
+    if not log: return pending('Покажите вывод Ansible. Если он сохранён в файл, укажите --set ansible_log=….')
+    text=read_text(log,600_000,tail=True)
+    text=re.sub(r'\x1b\[[0-9;]*m','',text)
+    blocks=re.split(r'(?m)^PLAY RECAP\s*\*+\s*$',text)
+    if len(blocks)<2: return pending('В предоставленном файле не найден итоговый блок PLAY RECAP.')
+    rows={}
+    for line in blocks[-1].splitlines():
+        m=re.match(r'^\s*([\w.:-]{1,128})\s+:\s+(.*)',line)
+        if not m: continue
+        values={k:int(v) for k,v in re.findall(r'\b(ok|changed|unreachable|failed|skipped|rescued|ignored)=(\d{1,8})\b',m[2])}
+        if {'ok','changed','unreachable','failed'}<=values.keys(): rows[m[1]]=values
+    if not target:
+        if len(rows)!=1: return pending('В PLAY RECAP нет единственного узла. Укажите его имя в inventory (--set ansible_target=…).')
+        target=next(iter(rows))
+    if target not in rows: return pending('В PLAY RECAP нет указанного узла inventory.')
+    if target in ('localhost','127.0.0.1','::1'): return pending('В PLAY RECAP указан локальный узел. Нужен вывод для управляемой ВМ.')
+    info=' '.join(f'{k}={v}' for k,v in rows[target].items())
+    return pending(f'В сохранённом PLAY RECAP для {clean(target)}: {info}. Сверьте, к какому запуску относится файл, и подтвердите результат на узле.')
+
 
 def probe_samba_user(ctx,user,marker='',group_text=''):
     import base64
@@ -1508,12 +1820,21 @@ def probe_samba_user(ctx,user,marker='',group_text=''):
     return Result('ok','Доменная учётная запись найдена на контроллере.')
 
 
-def probe_nft(ctx):
+def probe_nft(ctx,restricted=False):
     tables=as_json(output('nft','-j','list','ruleset',note='Для просмотра действующей политики nftables нужны права на этом узле'))
     entities=tables.get('nftables',[])
     hooks={(c.get('family'),c.get('table'),c.get('name')):c for e in entities if (c:=e.get('chain')) and c.get('hook')=='input' and c.get('family') in ('inet','ip','ip6')}
     rules=[r for e in entities if (r:=e.get('rule')) and (r.get('family'),r.get('table'),r.get('chain')) in hooks]
-    return result(bool(hooks) and bool(rules),f'Найдены действующие входные цепочки nftables ({len(hooks)}) и правила в них ({len(rules)}).','Входные цепочки nftables с правилами не найдены.')
+    if not hooks or not rules: return Result('fail','Входные цепочки nftables с правилами не найдены.')
+    summary=clean(', '.join(f'{f} {t}/{n}: policy {c.get("policy","?")}' for (f,t,n),c in hooks.items()),350)
+    info=f'Входные цепочки ({len(hooks)}), правил {len(rules)}: {summary}.'
+    if not restricted: return Result('ok',info)
+    blocks=sum(c.get('policy')=='drop' for c in hooks.values())
+    explicit=sum(any('drop' in expr or 'reject' in expr for expr in r.get('expr',[])) for r in rules)
+    logs=sum(any('log' in expr for expr in r.get('expr',[])) for r in rules)
+    if (blocks or explicit) and logs:
+        return Result('ok',info+f' Политики drop: {blocks}; явные drop/reject: {explicit}; правил с log: {logs}. Порядок и попадание под правило сверяются по демонстрации.')
+    return pending(info+' Отсечение и журналирование в этих цепочках не подтверждены. Покажите переходы в пользовательские цепочки, если они используются.')
 
 def probe_certificate(ctx,leaf,ca,name):
     p,q=(str(Path(x).expanduser().resolve()) for x in (leaf,ca))
@@ -1565,6 +1886,10 @@ DIR=I('data_dir','Абсолютный путь к учебному катало
 IFACE=O('interface','Имя интерфейса клиента, если их несколько')
 INV=I('inventory','Путь к файлу или каталогу inventory')
 PLAY=I('playbook','Путь к playbook студента')
+RECAP=O('ansible_log','Файл с сохранённым выводом Ansible, Enter — показ студентом')
+ANSIBLE_TARGET=O('ansible_target','Имя управляемого узла в PLAY RECAP, Enter — определить')
+CLIENT_MAC=O('client_mac','MAC учебного DHCP-клиента')
+LEASES_FILE=O('dhcp_leases','Файл аренд DHCP, Enter — стандартное расположение')
 DB=O('db','Имя учебной БД, Enter — если она одна')
 DBSOCK=O('db_socket','Путь к сокету SQL, Enter — системный')
 DBHOST=I('db_host','IP или имя сервера MariaDB')
@@ -1589,21 +1914,24 @@ T('asos',1,'Адрес, имя узла и доступ по SSH',
   Q(1,'srv','У сервера задано нужное имя','hostname',expected=I('server_name','Имя сервера по работе')),
   Q(1,'client','Сервер доступен со второго узла','ping',host=SRV),
   C(2,'client','Сервер отвечает по SSH',SRV,SSH,ssh=True),
-  Q(2,'srv','Включены ключи и закрыт парольный вход root','sshd',case='keys'),
+  Q(2,'srv','Включены ключи и закрыт парольный вход root','sshd',case='keys',client_addr=CLIENT),
   M(2,'client','Вход по ключу и журнал входов','Студент показывает вход по ключу и записи об успешной и неуспешной попытках на сервере.'))
 T('asos',2,'Прямая и обратная зоны BIND9',
   S(1,'srv','Работает BIND9',('named.service','bind9.service'),('named',)),
-  Q(1,'client','Прямая A-запись веб-сервера','dns',server=DNS,port=DNSS,name=I('web_name','Имя веб-сервера в lab.test','web.lab.test'),expected=I('web_ip','Ожидаемый IP веб-сервера'),zone='lab.test'),
-  Q(1,'client','Прямая A-запись файлового сервера','dns',server=DNS,port=DNSS,name=I('files_name','Имя файлового сервера в lab.test','files.lab.test'),expected=I('files_ip','Ожидаемый IP файлового сервера'),zone='lab.test'),
-  Q(1,'client','Клиент разрешает имя в рабочей настройке','resolve',name=I('web_name','Имя веб-сервера','web.lab.test'),expected=I('web_ip','Ожидаемый IP веб-сервера')),
-  Q(2,'client','PTR веб-сервера','dns',server=DNS,port=DNSS,typ='PTR',name=I('web_ip','Ожидаемый IP веб-сервера'),expected=I('web_name','Имя веб-сервера','web.lab.test')),
-  Q(2,'client','PTR файлового сервера','dns',server=DNS,port=DNSS,typ='PTR',name=I('files_ip','Ожидаемый IP файлового сервера'),expected=I('files_name','Имя файлового сервера','files.lab.test')),
+  Q(1,'client','DNS авторитетен для lab.test и отдаёт SOA и NS','dns_zone',server=DNS,port=DNSS,zone='lab.test'),
+  Q(1,'client','Прямая A-запись веб-сервера','dns',server=DNS,port=DNSS,name=I('web_name','Имя веб-сервера в lab.test','web.lab.test'),expected=O('web_ip','Ожидаемый IP веб-сервера'),zone='lab.test',compare=True),
+  Q(1,'client','Прямая A-запись файлового сервера','dns',server=DNS,port=DNSS,name=I('files_name','Имя файлового сервера в lab.test','files.lab.test'),expected=O('files_ip','Ожидаемый IP файлового сервера'),zone='lab.test',compare=True),
+  Q(1,'client','Клиент разрешает имя в рабочей настройке','resolve',name=I('web_name','Имя веб-сервера','web.lab.test'),expected=O('web_ip','Ожидаемый IP веб-сервера')),
+  Q(2,'client','PTR веб-сервера','dns',server=DNS,port=DNSS,typ='PTR',name=I('web_ip','Ожидаемый IP веб-сервера'),expected=I('web_name','Имя веб-сервера','web.lab.test'),authoritative=True),
+  Q(2,'client','PTR файлового сервера','dns',server=DNS,port=DNSS,typ='PTR',name=I('files_ip','Ожидаемый IP файлового сервера'),expected=I('files_name','Имя файлового сервера','files.lab.test'),authoritative=True),
   Q(2,'client','Псевдоним CNAME ведёт на веб-сервер','dns',server=DNS,port=DNSS,typ='CNAME',name=I('alias','Имя псевдонима в lab.test','www.lab.test'),expected=I('web_name','Имя веб-сервера','web.lab.test'),zone='lab.test'),
   M(2,'client','Объяснение последствий ошибки записи','Попросите объяснить, чем ошибочный A, CNAME или PTR изменил бы наблюдаемый результат.'))
 T('asos',3,'DHCP и резервирование адреса',
+  Q(1,'srv','На сервере работает DHCP и слушается UDP/67','dhcp_server'),
   Q(1,'client','На клиенте есть динамическая аренда','dhcp',interface=IFACE,dns=O('lease_dns','DNS из условий стенда, если известен')),
   M(1,'srv','Заданы пул, маска и DNS','Покажите на DHCP-сервере диапазон, параметры и запись о выданной аренде клиента.'),
   Q(2,'client','Клиент получил зарезервированный адрес','dhcp',interface=IFACE,expected=I('reserved_ip','Полный зарезервированный IP клиента')),
+  Q(2,'srv','На сервере видна аренда нужного IP для MAC клиента','dhcp_server',ip=I('reserved_ip','Полный зарезервированный IP клиента'),mac=CLIENT_MAC,leases=LEASES_FILE),
   M(2,'srv','Резервация по MAC и обновление аренды','Покажите совпадение MAC, исключение адреса из общего пула и повторную выдачу по журналу.'))
 T('asos',4,'Пользователи отделов и делегирование прав',
   Q(1,'srv','Пользователь входит в нужную группу отдела','identity',user=USER,group=GROUP),
@@ -1624,11 +1952,11 @@ T('asos',6,'Контроллер Samba AD и доступ к общему рес
   Q(1,'srv','На контроллере найдена доменная запись','samba_user',user=USER),
   Q(1,'client','DNS обнаруживает службы edu.test','domain_dns',server=DNS,domain='edu.test'),
   Q(2,'srv','В созданной доменной группе есть участники','domain_group',group=GROUP),
-  Q(2,'client','Доменная запись доступна через NSS','identity',user=I('domain_login','Имя входа доменного пользователя на Debian'),group=O('domain_group','Имя доменной группы в NSS, если отличается')),
+  Q(2,'client','Доменная запись доступна через NSS','identity',user=I('domain_login','Имя входа доменного пользователя на Debian'),group=O('domain_group','Имя доменной группы в NSS, если отличается'),domain=True),
   M(2,'client','Доменный вход и доступ к папке','Войдите под участником и неучастником группы, покажите успешный доступ и отказ к одному ресурсу.'))
 T('asos',7,'OpenLDAP и репликация',
   Q(1,'srv2','LDAP содержит два подразделения, пользователей и группу','ldap',host=SRV1,base='dc=college,dc=test',port=I('ldap_port','Порт LDAP','389')),
-  Q(2,'srv2','Контрольная LDAP-запись найдена на обоих узлах','ldap',host=SRV1,replica=SRV2,base='dc=college,dc=test',port=I('ldap_port','Порт LDAP','389'),changed_dn=I('ldap_dn','DN контрольной добавленной/изменённой записи')),
+  Q(2,'srv2','Контрольная LDAP-запись совпадает на обоих узлах','ldap',host=SRV1,replica=SRV2,base='dc=college,dc=test',port=I('ldap_port','Порт LDAP','389'),changed_dn=I('ldap_dn','DN контрольной добавленной/изменённой записи')),
   M(2,'srv2','Изменения приходят на реплику только для чтения','Покажите изменение и добавление с основного узла, оба результата на реплике, её режим и записи синхронизации.'))
 T('asos',8,'FreeRADIUS и политика доступа',
   S(1,'srv','Работает FreeRADIUS',('freeradius.service','radiusd.service'),('freeradius','radiusd')),
@@ -1672,7 +2000,7 @@ T('asos',14,'Nginx как обратный прокси и HTTPS',
   W(2,'client','HTTP ведёт на HTTPS того же сайта',WEB,mode='https_redirect'),
   M(2,'srv2','Прокси связан с отдельным приложением и журналом','Покажите узел приложения, выбранный upstream и записи запросов на прокси.'))
 T('asos',15,'MariaDB: две таблицы по две записи',
-  Q(1,'srv','В базе две таблицы по две записи, найдена фамилия','db',db=DB,sock=DBSOCK,check='counts',marker=NAME),
+  Q(1,'srv','В базе две таблицы по две записи, найдена фамилия','db',db=DB,sock=DBSOCK,check='counts',marker=O('surname','Фамилия студента в проверяемых данных')),
   Q(1,'srv','Две таблицы связаны','db',db=DB,sock=DBSOCK,check='fk',proof='Если связь логическая, покажите ключи и совпадающие значения связанных записей.'),
   C(2,'client','С другого узла доступен порт MariaDB',DBHOST,DBPORT),
   M(2,'client','У приложения есть ограниченный доступ к БД','Под отдельной записью со второго узла покажите чтение, допустимое изменение тестовой записи и отказ в административной операции.'))
@@ -1689,7 +2017,7 @@ T('asos',17,'Веб-контейнер и перенос собственног�
   M(2,'srv2','Образ собран и перенесён без внешнего реестра','Покажите исходный образ и материалы локальной сборки и переноса.'))
 T('asos',18,'Docker Compose: простой контейнер и веб-приложение',
   Q(1,'srv','Compose установлен и запустил контейнер','compose',project=PROJECT),
-  Q(2,'srv','Порт веб-приложения опубликован контейнером Compose','compose',project=PROJECT,mode='publish',port=I('published_port','Порт, опубликованный для веб-приложения')), 
+  Q(2,'srv','Порт веб-приложения опубликован контейнером Compose','compose',project=PROJECT,mode='publish',port=O('published_port','Порт, опубликованный для веб-приложения')),
   W(2,'client','Веб-приложение открывается по сети, фамилия найдена',WEB,marker=NAME))
 T('asos',19,'Ansible, развёртывание сайта и повторный запуск',
   B(1,'control','Ansible доступен','ansible'),
@@ -1698,13 +2026,14 @@ T('asos',19,'Ansible, развёртывание сайта и повторны�
   M(1,'control','Управляемый узел отвечает Ansible','Студент показывает успешное обращение к узлу из своего inventory.'),
   Q(2,'control','Сохранены inventory и playbook','artifacts',inventory=INV,playbook=PLAY),
   W(2,'control','Развёрнутая страница содержит фамилию',WEB,marker=NAME),
-  M(2,'control','Повторный запуск объяснён','Студент показывает результат повторного запуска playbook и объясняет строки changed/ok.'))
+  Q(2,'control','Повторный запуск объяснён','ansible_recap',log=RECAP,target=ANSIBLE_TARGET,proof='Студент показывает результат повторного запуска playbook и объясняет строки changed/ok.'))
 T('asos',20,'Входная политика nftables',
   Q(1,'srv','В ядре действуют входные цепочки nftables','nft'),
   C(1,'admin','С административного узла открыт SSH',SRV,SSH,ssh=True),
   W(1,'admin','С соседнего узла доступен HTTP',WEB),
   C(2,'limited','Клиент без права администрирования не соединяется по SSH',SRV,SSH,blocked=True),
   W(2,'limited','HTTP доступен обычному клиенту',WEB),
+  Q(2,'srv','Во входной политике есть признаки отсечения и журналирования','nft',restricted=True),
   M(2,'srv','Прочие подключения отсекаются и журналируются','Покажите правило, порядок обработки и соответствующую запись о запрещённом соединении.'))
 T('asos',21,'Полная, инкрементальная и дифференциальная копии',
   Q(1,'srv2','В полной копии есть контрольный файл данных','backup_sample',path=I('backup_dir','Каталог готовой полной копии'),member=I('sample_relative','Относительный путь контрольного файла в копии')),
@@ -1756,7 +2085,7 @@ T('asos',29,'Samba AD college.test, доменный вход и общий ре
   Q(1,'srv','Логины различаются','distinct',first=I('account_one','Логин первой доменной записи'),second=I('account_two','Логин второй доменной записи')),
   Q(1,'srv','Создана группа lab_9sad224','domain_group',group='lab_9sad224',allow_empty=True),
   Q(1,'client','С клиента видны службы домена college.test','domain_dns',server=DNS,domain='college.test'),
-  Q(2,'client','Учётная запись рабочая в клиентской системе','identity',user=I('domain_login','Имя входа доменного пользователя на Debian')),
+  Q(2,'client','Учётная запись рабочая в клиентской системе','identity',user=I('domain_login','Имя входа доменного пользователя на Debian'),domain=True),
   M(2,'client','Вход и контролируемый доступ к Samba','Покажите доменный вход, успех участника lab_9sad224, отказ неучастнику и записи аутентификации.'))
 T('asos',30,'Обновление пакетов через Ansible с проверкой сайта',
   W(1,'control','Сайт на втором узле отдаёт страницу с фамилией',WEB,marker=NAME),
@@ -1842,8 +2171,10 @@ T('poks',12,'GRE и маршруты между SRV-1 и SRV-2',
   Q(2,'rtr2','К SRV-1 маршрут ведёт через GRE','tunnel',kind='gre',address='10.255.0.2',dest=SRV1),
   Q(2,'srv1','SRV-1 и SRV-2 обмениваются трафиком','ping',host=SRV2))
 T('poks',13,'DHCP: резервация 10.20.20.5 и учебный DNS',
+  Q(1,'rtr1','На RTR-1 действует DHCP-сервер с UDP/67','dhcp_server'),
   Q(1,'pc1','PC-1 получил динамический IPv4-адрес','dhcp',interface=IFACE),
-  Q(2,'pc1','В аренде есть адрес 10.20.20.5 и DNS 10.20.10.10','dhcp',interface=IFACE,expected='10.20.20.5',dns='10.20.10.10',router='10.20.20.1'),
+  Q(2,'pc1','В аренде есть адрес 10.20.20.5/28 и DNS 10.20.10.10','dhcp',interface=IFACE,expected='10.20.20.5',dns='10.20.10.10',router='10.20.20.1',prefix=28),
+  Q(2,'rtr1','На RTR-1 найдена действующая аренда 10.20.20.5 для PC-1','dhcp_server',ip='10.20.20.5',mac=CLIENT_MAC,leases=LEASES_FILE),
   M(2,'rtr1','Адрес закреплён за MAC PC-1','Покажите резервацию в конфигурации и повторную выдачу именно PC-1.'))
 T('poks',14,'SSH для netuser на 2222, две попытки и баннер',
   C(1,'pc1','SSH отвечает на заданном порту 2222',SRV1,2222,ssh=True),
@@ -1880,8 +2211,8 @@ T('poks',19,'Учебный CA и HTTPS web.campus.test',
   M(2,'pc1','Браузер открывает сайт без предупреждения','Покажите доверенный корневой CA и действующее соединение в браузере PC-1 без обхода предупреждения.'))
 T('poks',20,'Импорт users.csv в CAMPUS.TEST',
   Q(1,'srv2','Логины из CSV входят в доменную группу staff','domain_group',group='staff',csv_path=I('users_csv','Путь к исходному users.csv'),column=O('csv_login_column','Колонка с логинами, Enter — определить')),
-  Q(2,'pc1','NSS видит импортированного пользователя и staff','identity',user=I('domain_login','Имя доменного пользователя в NSS'),group=I('staff_nss','Имя группы staff в NSS','staff')),
-  Q(2,'pc1','Домашний каталог доступен в его сеансе','identity',user=I('domain_login','Имя доменного пользователя в NSS'),session=True),
+  Q(2,'pc1','NSS видит импортированного пользователя и staff','identity',user=I('domain_login','Имя доменного пользователя в NSS'),group=I('staff_nss','Имя группы staff в NSS','staff'),domain=True),
+  Q(2,'pc1','Домашний каталог доступен в его сеансе','identity',user=I('domain_login','Имя доменного пользователя в NSS'),session=True,domain=True),
   M(2,'pc1','Пользователь входит в доменную сессию','Покажите вход одной из записей CSV в домен и открытие её домашнего каталога.'))
 T('poks',21,'Два сайта через Nginx и Basic Authentication',
   S(1,'edge1','На EDGE-1 работает Nginx',NG,('nginx',)),
@@ -1898,13 +2229,13 @@ T('poks',22,'Сетевая PDF-очередь CUPS по умолчанию',
 T('poks',23,'Compose: веб-приложение и MariaDB, порт 8080',
   Q(1,'srv2','В Compose работают приложение и MariaDB','compose',project=PROJECT,mode='pair',db_service=DBSERVICE,web_service=WEBSERVICE),
   W(2,'pc1','Приложение отвечает на порту 8080',I('web_url','URL приложения с портом :8080'),port=8080,custom=True),
-  Q(2,'srv2','MariaDB хранит данные на постоянном томе или bind mount','compose',project=PROJECT,mode='persist',db_service=DBSERVICE,web_service=WEBSERVICE,db_dir=I('db_datadir','Путь каталога данных внутри контейнера','/var/lib/mysql')),
+  Q(2,'srv2','MariaDB хранит данные постоянно, веб-сервис публикует порт 8080','compose',project=PROJECT,mode='persist',port=8080,db_service=DBSERVICE,web_service=WEBSERVICE,db_dir=I('db_datadir','Путь каталога данных внутри контейнера','/var/lib/mysql')),
   M(2,'pc1','Тестовая запись переживает перезапуск','Внесите различимую запись в учебное приложение, перезапустите контейнеры сами и покажите ту же запись с PC-1.'))
 T('poks',24,'Сетевой каталог NFS /srv/shared',
   Q(1,'srv1','Сервер экспортирует /srv/shared','export',path='/srv/shared'),
   Q(1,'pc1','Клиент использует данный экспорт','nfs',path=I('mount_dir','Точка монтирования NFS на PC-1')),
   Q(2,'pc1','Найдено автоматическое подключение NFS','nfs',path=I('mount_dir','Точка монтирования NFS на PC-1'),auto=True),
-  Q(2,'pc1','Обычный пользователь может читать и писать','access',path=I('nfs_test_path','Тестовый файл или каталог внутри NFS'),write=True),
+  Q(2,'pc1','Обычный пользователь может читать и писать внутри NFS','access',path=I('nfs_test_path','Тестовый файл или каталог внутри NFS'),write=True,nfs_mount=I('mount_dir','Точка монтирования NFS на PC-1')),
   M(2,'pc1','Файл реально прочитан и записан','Покажите запись в учебный файл и его чтение после автоподключения.'))
 T('poks',25,'Обновление Debian и проверка Firefox ESR',
   PK(1,'pc1','Firefox ESR установлен после обновления','firefox-esr'),
@@ -1937,7 +2268,7 @@ T('poks',29,'Веб-приложение на Apache, PHP и MariaDB',
   M(2,'srv1','Схема соответствует database.sql','Покажите результат импорта и подключение приложения к appdb под отдельной записью.'))
 T('poks',30,'Вход в CAMPUS.TEST и доверие к CA в Firefox ESR',
   PK(1,'pc1','Firefox ESR установлен','firefox-esr'),
-  Q(1,'pc1','Доменный пользователь определяется через NSS','identity',user=I('domain_login','Имя доменной записи в NSS')),
+  Q(1,'pc1','Доменный пользователь определяется через NSS','identity',user=I('domain_login','Имя доменной записи в NSS'),domain=True),
   M(1,'pc1','PC-1 вошёл в домен CAMPUS.TEST','Покажите активное присоединение к домену и вход под доменной записью.'),
   W(2,'pc1','Сайт доступен по TLS с правильным именем','https://web.campus.test',site='web.campus.test',https=True,ca=CA),
   M(2,'pc1','Корневой сертификат доверен Firefox ESR','Покажите https://web.campus.test в Firefox ESR без предупреждения и доверие к учебному CA.'))
@@ -2144,7 +2475,7 @@ def print_plan(subject,n):
         print(f'\nЭтап {stage}: '+('базовый' if stage=='1' else 'повышенный'))
         for idx,c in enumerate(checks):
             if c.stage!=stage: continue
-            print(f'  {row_id(c,idx)} [{ROLES[c.role]}] {c.title}' + (' (показ студентом)' if c.probe=='manual' else ''))
+            print(f'  {row_id(c,idx)} [{ROLES[c.role]}] {c.title}' + (' (показ студентом)' if c.probe in DEMO_PROBES else ''))
             if c.proof: print('       '+c.proof)
             for p in params_in(c): ps.setdefault(p.key,p)
     if ps:
@@ -2187,9 +2518,14 @@ def report_text(doc):
         head+=['',f'Этап {stage} ({name}): {state}.']
         for x in items:
             if x['status']=='skipped': continue
-            head.append(f'  {x["id"]} {LABELS[x["status"]]} [{ROLES[x["role"]]}]: {x["title"]}')
+            label='СОПОСТАВЛЕНО' if x.get('compared') else LABELS[x['status']]
+            origin=(' / '+x['origin']) if x.get('origin') else ''
+            head.append(f'  {x["id"]} {label} [{ROLES[x["role"]]}{origin}]: {x["title"]}')
             head.append('     '+x['note'])
     head+=['','Итог: '+report_counts(rows)+'.',
+           (f'Из подтверждённых: автоматически {sum(r["status"]=="ok" and not r.get("compared") for r in rows)}, '
+            f'сопоставлением ВМ {sum(bool(r.get("compared")) for r in rows)}, '
+            f'по демонстрации {sum(r["status"]=="manual_ok" for r in rows)}.'),
            'Пункты без подтверждения можно проверить на нужной ВМ или по демонстрации. Оценку выставляет преподаватель.','']
     return '\n'.join(head)
 
@@ -2251,7 +2587,7 @@ def check_on_node(ctx,c,node):
     if node=='unknown':
         note='Роль этой ВМ не определена. '+where
         # A local observation is useful, but cannot prove a role-specific result.
-        if c.probe in ('tool','packages','service','compose','container'):
+        if c.probe in ('tool','packages','service','compose','container','db','dhcp_server','ip','nft','ospf','export','ovs'):
             observation=verify_check(ctx,c)
             note+=' На этой ВМ: '+observation.note
         return pending(note)
@@ -2270,8 +2606,8 @@ def manual_entry():
 
 
 def validate_report(v):
-    if not isinstance(v,dict) or v.get('version') not in ('1.0',VERSION):
-        raise ValueError('Нужны JSON-отчёты скрипта версии 1.0 или 1.1.')
+    if not isinstance(v,dict) or v.get('version')!=VERSION:
+        raise ValueError(f'Для сводного отчёта повторите проверку на всех ВМ скриптом версии {VERSION}.')
     subject,n=v.get('subject'),v.get('ticket')
     if (subject,n) not in PLANS or not isinstance(n,int): raise ValueError('Неизвестный билет в отчёте.')
     _,checks=PLANS[subject,n]
@@ -2289,12 +2625,58 @@ def validate_report(v):
         r['note']=clean(r['note'],700)
         when=datetime.fromisoformat(r['observed'])
         if when.utcoffset() is None: raise ValueError('В отчёте нет времени наблюдения.')
+        r['origin']=clean(r.get('origin',''),100)
+        r.pop('compared',None)
+        ev=r.get('evidence')
+        if ev is not None:
+            if (c.probe!='tcp' or not isinstance(ev,dict) or ev.get('kind')!='tcp'
+                or ev.get('outcome') not in ('open','refused','timeout') or type(ev.get('port')) is not int
+                or not 1<=ev['port']<=65535 or not isinstance(ev.get('ip'),str) or not lab_ip(ev['ip'])
+                or not isinstance(ev.get('source'),str) or ev['source'] and not lab_ip(ev['source'])):
+                raise ValueError('Непригодное наблюдение TCP в отчёте.')
+            if r['status']=='ok' and c.args.get('blocked'):
+                # Recalculate comparisons from measurements, including in an already combined report.
+                if ev['outcome'] not in ('refused','timeout'): raise ValueError('Некорректный результат проверки ограничения.')
+                r['status']='pending'
+                r['note']=clean(r.get('raw_note',''),700) or 'TCP-соединение не установилось; нужен второй отчёт.'
+        elif c.probe=='tcp' and r['status']=='ok':
+            raise ValueError('В отчёте о TCP нет измерения. Повторите проверку.')
     theory=v.get('theory')
     if theory is not None:
         if not isinstance(theory,dict) or theory.get('status') not in ('manual_ok','manual_fail') or not isinstance(theory.get('note'),str):
             raise ValueError('Некорректная запись по теории.')
         theory['note']=clean(theory['note'],700)
     return t
+
+
+def compare_tcp_access(subject,ticket,rows):
+    _,checks=PLANS[subject,ticket]
+    observed={r['id']:r for r in rows}
+    for i,check in enumerate(checks):
+        if check.probe!='tcp' or not check.args.get('blocked'): continue
+        restricted=observed[row_id(check,i)]
+        ev=restricted.get('evidence') or {}
+        if restricted['status']!='pending' or ev.get('outcome') not in ('timeout','refused') or not ev.get('source'):
+            continue
+        def nonloopback(ip): return ip and not ipaddress.ip_address(ip).is_loopback
+        if not all(nonloopback(ev[k]) for k in ('ip','source')) or ev['source']==ev['ip']: continue
+        for j,allow in enumerate(checks):
+            if (allow.probe!='tcp' or allow.args.get('blocked') or allow.role==check.role
+                or any(allow.args.get(p)!=check.args.get(p) for p in ('host','port'))): continue
+            yes=observed[row_id(allow,j)]
+            good=yes.get('evidence') or {}
+            if (yes['status']!='ok' or good.get('outcome')!='open'
+                or any(good[k]!=ev[k] for k in ('ip','port')) or not nonloopback(good.get('source'))
+                or good['source'] in (ev['source'],ev['ip'])): continue
+            delta=abs(datetime.fromisoformat(yes['observed'])-datetime.fromisoformat(restricted['observed'])).total_seconds()
+            if delta>900: continue
+            target=hostport(ev['ip'],ev['port'])
+            restricted['raw_note']=restricted['note']
+            restricted['status']='ok';restricted['compared']=True
+            restricted['note']=(f'{target}: доступ с {good["source"]} подтверждён ({yes["id"]}), '
+                                f'с {ev["source"]} соединение не установилось; замеры сделаны с разницей {int(delta)} с. '
+                                'Причину отказа и конкретное правило сверяйте отдельно.')
+            break
 
 
 def combine(paths):
@@ -2307,7 +2689,7 @@ def combine(paths):
     key=lambda d:(d['subject'],d['ticket'],clean(d['student']).casefold())
     if any(key(d)!=key(first) for _,d in docs): raise ValueError('Можно объединять отчёты только по одному билету и одному студенту.')
     if not first['student']:
-        print('В отчётах не указан студент. Сверьте, что они относятся к одной работе.')
+        raise ValueError('Укажите один и тот же идентификатор работы через --student при проверке на каждой ВМ.')
     best={}
     theory=None
     for _,doc in docs:
@@ -2317,10 +2699,45 @@ def combine(paths):
             if old is None:
                 best[r['id']]=r;continue
             # Последнее доказательство важнее раннего. Пропуски не отменяют наблюдения.
-            priority={'other':0,'skipped':0,'pending':1,'ok':2,'manual_ok':2,'fail':2,'manual_fail':2}
-            p,n=priority[old['status']],priority[r['status']]
+            def priority(row):
+                if row['status'] in GOOD|BAD: return 3
+                if row['status']=='pending': return 2 if row.get('evidence') else 1
+                return 0
+            p,n=priority(old),priority(r)
             if n>p or n==p and datetime.fromisoformat(r['observed'])>=datetime.fromisoformat(old['observed']): best[r['id']]=r
-    return make_report(first['subject'],first['ticket'],first['student'],'сводный отчёт',list(best.values()),theory)
+    rows=list(best.values())
+    compare_tcp_access(first['subject'],first['ticket'],rows)
+    return make_report(first['subject'],first['ticket'],first['student'],'сводный отчёт',rows,theory)
+
+
+def profile_values(path,subject,ticket):
+    doc=json.loads(read_text(path,65536),object_pairs_hook=unique_keys)
+    if not isinstance(doc,dict) or set(doc)!={'subject','ticket','settings'} or doc.get('subject')!=subject or type(doc.get('ticket')) is not int or doc['ticket']!=ticket:
+        raise ValueError('Профиль должен содержать subject, ticket и settings для выбранного билета.')
+    values=doc['settings']
+    if not isinstance(values,dict) or not all(isinstance(v,str) for v in values.values()):
+        raise ValueError('В settings нужны параметры со строковыми значениями.')
+    return values
+
+
+def unique_keys(items):
+    values={}
+    for k,v in items:
+        if k in values: raise ValueError('Профиль содержит повторяющийся параметр.')
+        values[k]=v
+    return values
+
+
+def print_coverage(subject=None,ticket=None):
+    tickets=[(s,n,title,checks) for (s,n),(title,checks) in PLANS.items()
+             if (subject is None or s==subject) and (ticket is None or n==ticket)]
+    observed=demonstrated=0
+    for s,n,title,checks in tickets:
+        manual=sum(c.probe in DEMO_PROBES for c in checks)
+        auto=len(checks)-manual
+        observed+=auto; demonstrated+=manual
+        print(f'{s.upper()} {n:02d}: {auto} с проверкой, {manual} с показом — {title}')
+    print(f'Всего билетов: {len(tickets)}. Критериев: {observed+demonstrated}; с проверкой: {observed}, с показом: {demonstrated}.')
 
 
 def cli():
@@ -2355,8 +2772,10 @@ def cli():
     parser.add_argument('--node',help='роль текущего узла; доступные роли показывает --show')
     parser.add_argument('--stage',choices=('1','2','all'),default='all',help='проверять этап 1, этап 2 или оба (all)')
     parser.add_argument('--set',dest='settings',metavar='ИМЯ=ЗНАЧЕНИЕ',action='append',default=[],help='задать параметр без повторного ввода; список в --show')
+    parser.add_argument('--profile',metavar='JSON',help='подставить подготовленные параметры выбранного билета; --set имеет приоритет')
     parser.add_argument('--student',help='идентификатор студента для отчёта')
     parser.add_argument('--list',action='store_true',help='вывести названия билетов')
+    parser.add_argument('--coverage',action='store_true',help='показать число критериев с проверкой и с демонстрацией по билетам')
     parser.add_argument('--show',action='store_true',help='показать теорию и критерии выбранного билета')
     parser.add_argument('--theory',action='store_true',help='добавить ручную отметку ответа на теорию')
     prompt_mode=parser.add_mutually_exclusive_group()
@@ -2372,6 +2791,8 @@ def cli():
         except (Pending,ValueError,OSError,TypeError,KeyError) as e:
             parser.error(clean(e))
         return finish(merged,a)
+    if a.coverage:
+        print_coverage(a.subject,a.ticket);return 0
     if a.list:
         for s in ((a.subject,) if a.subject else SUBJECTS):
             print(SUBJECTS[s])
@@ -2414,8 +2835,11 @@ def cli():
             if not node: return 0
             role_info='выбрана преподавателем'
     student=clean(a.student or (ask('Студент или номер работы (Enter — без имени): ') if guided else ''),100)
-    values={}
     keys={p.key for c in checks for p in params_in(c)}
+    try: values=profile_values(a.profile,a.subject,a.ticket) if a.profile else {}
+    except (OSError,ValueError,TypeError,Pending) as e: parser.error(clean(e))
+    invalid=values.keys()-keys
+    if invalid: parser.error('Неизвестный параметр в профиле. Посмотрите --show: '+clean(', '.join(sorted(invalid))))
     for s in a.settings:
         k,sep,v=s.partition('=')
         if not sep or k not in keys: parser.error('Неизвестный параметр. Посмотрите --show: '+clean(k))
@@ -2441,8 +2865,11 @@ def cli():
                 print('     '+LABELS[match.status]+': '+clean(match.note,550))
             note=match.note
             if c.proof and match.status not in ('ok','skipped'): note+=' '+c.proof
-            rows.append({'id':rid,'stage':stage,'role':c.role,'title':c.title,'status':match.status,
-                         'note':clean(note,700),'observed':now().isoformat(timespec='seconds')})
+            row={'id':rid,'stage':stage,'role':c.role,'title':c.title,'status':match.status,
+                 'note':clean(note,700),'observed':now().isoformat(timespec='seconds')}
+            if selected and (c.role==node or node=='unknown'): row['origin']=hostname
+            if c.role==node and match.evidence: row['evidence']=match.evidence
+            rows.append(row)
     theory=None
     if a.theory and interactive:
         print('\nОтвет на теорию: '+get_theory(a.subject,a.ticket))
@@ -2462,6 +2889,7 @@ def cli():
                 if m:
                     r['note']=clean(m[1]+f' [До показа: {LABELS[r["status"]]}. {r["note"]}]',700)
                     r['status']=m[0];r['observed']=now().isoformat(timespec='seconds')
+                    r.pop('evidence',None)
     doc=make_report(a.subject,a.ticket,student,node,rows,theory)
     doc.update(hostname=hostname,role_info=role_info)
     code=finish(doc,a)
