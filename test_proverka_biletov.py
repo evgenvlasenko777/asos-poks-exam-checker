@@ -134,7 +134,8 @@ class Measurements(unittest.TestCase):
         def docker(tool,*args,**_):
             if 'ps' in args: return '3'*64+'\n'+'7'*64+'\n'
             return '\n'.join('\t'.join(json.dumps(x) for x in d) for d in (db,web))
-        with patch.object(exam,'output',side_effect=docker),patch.object(exam,'call',return_value=SimpleNamespace(returncode=0,stdout='Compose')):
+        with patch.object(exam,'output',side_effect=docker),patch.object(exam,'call',return_value=SimpleNamespace(returncode=0,stdout='Compose')), \
+             patch.object(exam,'http_get',side_effect=ConnectionRefusedError):
             for spec,want in [(dict(mode='pair'),'ok'),(dict(mode='persist',port=8080),'ok'),
                               (dict(mode='persist',port=8007),'fail'),(dict(mode='publish'),'pending')]:
                 self.assertEqual(exam.probe_compose(exam.Context({},True),**spec).status,want)
@@ -427,6 +428,57 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaises(ValueError): exam.validate_report(doc)
 
 
+class Automatic(unittest.TestCase):
+    def test_batch_has_all_tickets_and_no_input(self):
+        import contextlib,io
+        with tempfile.TemporaryDirectory() as td, patch.object(sys,'argv',['exam','--all','--report',td+'/all']), \
+             patch('builtins.input',side_effect=AssertionError),patch.object(exam,'call',side_effect=exam.Pending('нет доступа')), \
+             patch.object(exam,'resolve',side_effect=exam.Pending('ВМ без сети')), \
+             patch.object(exam.socket,'getaddrinfo',side_effect=OSError), \
+             patch.object(exam,'running_processes',return_value=[]),contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(exam.cli(),0)
+            docs=json.loads((Path(td)/'all.json').read_text())['reports']
+            self.assertEqual({(d['subject'],d['ticket']) for d in docs},set(exam.PLANS))
+            for d in docs:
+                for r in d['rows']:
+                    if r['status'] not in exam.GOOD: self.assertTrue(r['commands'])
+
+    def test_partial_web_check_must_fetch_page_before_asking_for_marker(self):
+        ctx=exam.Context({},True)
+        with serve(http.server.ThreadingHTTPServer(('127.0.0.1',0),Page)) as port:
+            ctx.values['web_url']=f'http://127.0.0.1:{port}/'
+            check=exam.PLANS['asos',18][1][-1]
+            got=exam.verify_check(ctx,check)
+            self.assertEqual(got.status,'pending')
+            self.assertIn('HTTP 200',got.note)
+            ctx.values['surname']='Иванов'
+            self.assertEqual(exam.verify_check(ctx,check).status,'ok')
+
+    def test_nonstandard_name_does_not_block_service(self):
+        ctx=exam.Context({},True)
+        ctx.ticket=('poks',4)
+        with patch.object(exam,'binary',return_value=None), \
+             patch.object(exam,'running_processes',return_value=[('nginx',['nginx'])]):
+            ctx.cache['listeners']=[]
+            self.assertEqual(exam.check_on_node(ctx,exam.PLANS[ctx.ticket][1][0],'unknown').status,'ok')
+
+    def test_short_launch_without_prompts(self):
+        for key,label in [('а1','АСОС № 1:'),('p8','ПОКС № 8:')]:
+            r=subprocess.run([sys.executable,str(Path(exam.__file__).parent),key,'--no-report'],
+                             stdin=subprocess.DEVNULL,text=True,capture_output=True,timeout=25)
+            self.assertIn(label,r.stdout,r.stderr)
+            self.assertNotIn('Enter — выход',r.stdout)
+
+    def test_commands_for_every_criterion_and_hostname_scope(self):
+        names=set()
+        for (s,n),(_,checks) in exam.PLANS.items():
+            for c in checks:
+                if c.probe=='hostname': names.add((s,n))
+                cmds=exam.commands_for(exam.Context({},True),c,s,n)
+                self.assertTrue(cmds and all(cmd.strip() for cmd in cmds),(s,n,c.title))
+        self.assertEqual(names,{('asos',1),('poks',8)})
+
+
 class Reports(unittest.TestCase):
     def test_merge_requires_two_roles_same_target_and_recent_measurements(self):
         stamp=datetime.now(timezone.utc)
@@ -479,16 +531,17 @@ class Reports(unittest.TestCase):
     @unittest.skipUnless(shutil.which('script'),'util-linux script is needed for a real terminal')
     def test_quick_terminal_asks_subject_then_ticket_only(self):
         p=Path(exam.__file__).resolve()
-        cmd=shlex.join([sys.executable,str(p),'--no-report'])
+        cmd=shlex.join([sys.executable,str(p.parent),'--no-report'])
         for values,name in [('АСОС\n12\n','АСОС'),('2\n1\n','ПОКС')]:
             result=subprocess.run(['script','-qec',cmd,'/dev/null'],input=values,
                                   capture_output=True,text=True,timeout=12)
             text=result.stdout
             self.assertIn(result.returncode,(0,1,2),result.stderr+text)
-            self.assertLess(text.index('Предмет (Enter'),text.index('Номер билета (1–30'))
-            self.assertLess(text.index('Номер билета (1–30'),text.index('ОТЧЁТ О ПРОВЕРКЕ'))
-            self.assertIn(name+', МДК',text)
-            self.assertIn('Итог: подтверждено',text)
+            self.assertLess(text.index('Дисциплина (Enter'),text.index('Номер билета (1–30'))
+            self.assertLess(text.index('Номер билета (1–30'),text.index('Проверяю '+name))
+            self.assertIn('• подтверждено',text)
+            self.assertNotIn('На каком узле сейчас',text)
+            self.assertNotIn('Студент или номер работы (Enter',text)
             self.assertEqual(text.count('Enter — выход'),2)
             self.assertNotIn('Traceback',text)
 
