@@ -1,0 +1,2 @@
+# В Bash: source exam/start. Вопросы читаются с терминала, история — отдельно.
+EXAM_BASH_PIPE=1 python3 "$(dirname -- "${BASH_SOURCE[0]}")/proverka_biletov.py" "$@" 3< <(HISTTIMEFORMAT=; builtin history 400)

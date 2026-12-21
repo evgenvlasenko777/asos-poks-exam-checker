@@ -36,7 +36,7 @@ from urllib.parse import urljoin, urlsplit
 from xml.etree import ElementTree
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-VERSION = '1.4'
+VERSION = '1.5'
 SUBJECTS = {'asos': 'АСОС, МДК 02.01', 'poks': 'ПОКС, МДК 02.02'}
 ROLES = {'srv':'сервер', 'client':'клиент', 'srv1':'SRV-1', 'srv2':'SRV-2',
          'pc1':'PC-1', 'pc2':'PC-2', 'rtr1':'RTR-1', 'rtr2':'RTR-2', 'fw1':'FW-1',
@@ -367,6 +367,9 @@ def probe_packages(ctx, sets):
 
 def probe_distinct(ctx, first, second, third=''):
     values = [x.casefold() for x in (first,second,third) if x]
+    if ctx.ticket==('poks',16) and any(k in ctx.auto for k in ('package1','package2','package3')):
+        if not all(installed(pkg) for pkg in values):
+            return pending('В истории три имени, установка всех трёх не подтверждена.')
     return result(len(set(values))==len(values),'Указаны разные значения.','Часть указанных значений совпадает.')
 
 
@@ -917,17 +920,6 @@ def probe_ip(ctx, address='', interface='', static=False):
     return Result('ok',f'{n}: {a["local"]}/{a["prefixlen"]}.')
 
 
-def probe_hostname(ctx,expected):
-    actual=socket.gethostname().rstrip('.').casefold()
-    saved=saved_hostname()
-    note=f'Текущее имя: {actual}; /etc/hostname: {saved or "нет данных"}.'
-    if expected:
-        return result(actual==dnsname(expected),note,note+f' Ожидалось {expected}.')
-    if not saved or saved!=actual or actual in ('localhost','debian','localhost.localdomain','(none)'):
-        return pending(note+' Сверьте имя с заданием.')
-    return Result('ok',note+' Имя сохранено. Сверьте его со схемой задания.')
-
-
 def saved_hostname():
     try:
         for line in read_text('/etc/hostname',4096).splitlines():
@@ -1011,6 +1003,37 @@ def probe_dhcp(ctx,interface='',expected='',dns='',router='',prefix=0):
         if not any(r.get('gateway')==router and r.get('dev')==name for r in routes):
             return Result('fail',f'Клиент не использует ожидаемый шлюз {router} на {name}.')
     return Result('ok',f'Динамический адрес {a["local"]}/{a["prefixlen"]} на {name}' + (f', DHCP DNS {dns}' if dns else '') + (f', шлюз {router}' if router else '') + '.')
+
+
+def dhcp_hints(ctx):
+    """Reservations supply a reference for the live lease, not proof of issuance."""
+    reservations=set()
+    files=[Path('/etc/dhcp/dhcpd.conf'),Path('/etc/dnsmasq.conf')]
+    files+=sorted(Path('/etc/dnsmasq.d').glob('*.conf'))[:24]
+    for path in files:
+        try: text=re.sub(r'(?m)#.*$', '',read_text(path,256000))
+        except (Pending,OSError): continue
+        for line in re.findall(r'(?m)^\s*dhcp-host\s*=\s*(.+)$',text):
+            fields=line.strip().split(',')
+            mac=unique(f.lower() for f in fields if re.fullmatch(r'(?:[\da-fA-F]{2}:){5}[\da-fA-F]{2}',f))
+            ip=unique(f for f in fields if remote_ip(ctx,f))
+            if ip and mac: reservations.add((ip,mac))
+        for block in re.findall(r'(?s)\bhost\s+[\w.-]+\s*\{([^{}]*)\}',text):
+            hw=re.search(r'(?i)hardware\s+ethernet\s+([0-9a-f:]{17})\s*;',block)
+            fixed=re.search(r'fixed-address\s+([\d.]+)\s*;',block)
+            if hw and fixed and remote_ip(ctx,fixed[1]): reservations.add((fixed[1],hw[1].lower()))
+    ip='10.20.20.5' if ctx.ticket==('poks',13) else ctx.get('reserved_ip')
+    pair=unique(x for x in reservations if not ip or x[0]==ip)
+    if pair:
+        ctx.suggest('reserved_ip',pair[0],'резервация DHCP')
+        ctx.suggest('client_mac',pair[1],'резервация DHCP')
+    elif ip:
+        events,_=recent_events(ctx,'dhcp',programs=('dnsmasq','dhcpd','kea-dhcp4'),files=('/var/log/syslog','/var/log/daemon.log'))
+        peers=set()
+        for e in events:
+            m=re.search(r'\bDHCPACK(?:\([^)]+\)| on)?\s+([\d.]+)\s+(?:to )?([0-9a-fA-F:]{17})\b',e.message)
+            if m and m[1]==ip: peers.add(m[2].lower())
+        ctx.suggest('client_mac',unique(peers),'DHCPACK из журнала')
 
 
 def probe_dhcp_server(ctx,ip='',mac='',leases=''):
@@ -1756,7 +1779,7 @@ def probe_identity(ctx,user,group='',uid='',gid='',nologin=False,session=False,d
     if session:
         if str(os.getuid())!=row[2] or not Path(row[5]).is_dir() or not os.access(row[5],os.R_OK|os.X_OK):
             return pending('Запустите проверку в обычной сессии именно проверяемого пользователя и откройте его домашний каталог.')
-    return Result('ok',f'Учётная запись найдена: UID {row[2]}, GID {row[3]}' + (f', источник NSS: {provider}' if provider else '') + (', группа подтверждена' if group else '') + (', проверен каталог пользователя текущего сеанса' if session else '') + (', оболочка неинтерактивная' if nologin else '') + '.')
+    return Result('ok',f'{clean(user)}: UID {row[2]}, GID {row[3]}' + (f', источник NSS: {provider}' if provider else '') + (', группа подтверждена' if group else '') + (', проверен каталог пользователя текущего сеанса' if session else '') + (', оболочка неинтерактивная' if nologin else '') + '.')
 
 
 def probe_access(ctx,path,write=True,nfs_mount=''):
@@ -2459,9 +2482,8 @@ CUPS= ('cups.service',)
 SMB= ('samba-ad-dc.service','samba.service')
 
 # АСОС
-T('asos',1,'Адрес, имя узла и доступ по SSH',
+T('asos',1,'Постоянный адрес и доступ по SSH',
   Q(1,'srv','Постоянный адрес сервера','ip',address=O('server_ip','IP сервера по схеме, Enter — проверить сохранённые адреса'),static=True),
-  Q(1,'srv','Имя сервера','hostname',expected=O('server_name','Имя сервера по работе, Enter — сверить с /etc/hostname')),
   Q(1,'client','Сервер доступен со второго узла','ping',host=SRV),
   C(2,'client','Сервер отвечает по SSH',SRV,SSH,ssh=True),
   Q(2,'srv','Включены ключи и закрыт парольный вход root','sshd',case='keys',client_addr=CLIENT,user=O('ssh_user','Учебный пользователь SSH'),local_port=SSH),
@@ -2687,15 +2709,12 @@ T('poks',7,'Синхронизация времени четырёх узлов'
   Q(1,'pc1','PC-1 синхронизируется с SRV-1','chrony',source=SRV1),
   Q(2,'rtr1','RTR-1 синхронизируется с SRV-1','chrony',source=SRV1),
   Q(2,'rtr2','RTR-2 синхронизируется с SRV-1','chrony',source=SRV1))
-T('poks',8,'Ansible: разные имена и пользователи на двух ПК',
-  Q(1,'pc1','На PC-1 нужное имя компьютера','hostname',expected=I('pc1_name','Ожидаемое имя PC-1')),
+T('poks',8,'Ansible: разные пользователи и Firefox ESR на двух ПК',
   Q(1,'pc1','Учётная запись PC-1 создана','identity',user=I('pc1_user','Учётная запись PC-1')),
   PK(1,'pc1','Firefox ESR установлен','firefox-esr'),
   M(1,'srv2','Есть результат применения playbook к PC-1','Покажите успешное выполнение на PC-1.'),
-  Q(2,'pc2','На PC-2 нужное имя компьютера','hostname',expected=I('pc2_name','Ожидаемое имя PC-2')),
   Q(2,'pc2','Учётная запись PC-2 создана','identity',user=I('pc2_user','Учётная запись PC-2')),
   PK(2,'pc2','На PC-2 тоже установлен Firefox ESR','firefox-esr'),
-  Q(2,'pc2','Имена PC-1 и PC-2 различаются','distinct',first=I('pc1_name','Ожидаемое имя PC-1'),second=I('pc2_name','Ожидаемое имя PC-2')),
   Q(2,'pc2','Учётные записи в заданиях двух ПК различаются','distinct',first=I('pc1_user','Учётная запись PC-1'),second=I('pc2_user','Учётная запись PC-2')),
   M(2,'srv2','Узлы получили разные параметры из playbook','Покажите inventory и применение разных значений на PC-1 и PC-2.'))
 T('poks',9,'Перенос домашнего каталога через rsync',
@@ -3019,6 +3038,155 @@ def host_aliases(ctx):
     return records
 
 
+def history_lines():
+    """Only this account; bounded tails. The optional pipe also sees unflushed Bash history."""
+    for name in ('.bash_history','.zsh_history'):
+        path=Path.home()/name
+        try:
+            st=path.lstat()
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid!=os.geteuid()
+                    or st.st_mtime<now().timestamp()-86400): continue
+            with path.open('rb') as f:
+                f.seek(max(0,st.st_size-96000))
+                if f.tell(): f.readline(96000)
+                yield from f.read(96000).decode('utf8','replace').splitlines()[-400:]
+        except OSError: continue
+    if os.environ.get('EXAM_BASH_PIPE')=='1':
+        try:
+            if stat.S_ISFIFO(os.fstat(3).st_mode):
+                with os.fdopen(3,'rb') as pipe:
+                    yield from pipe.read(96000).decode('utf8','replace').splitlines()[-400:]
+        except OSError: pass
+
+
+def history_hints(ctx):
+    """Parse a few literal arguments, never keep shell lines, credentials or command output."""
+    if 'hints' in ctx.cache: return ctx.cache['hints']
+    hints={}
+    def add(key,value):
+        hints.setdefault(key,set()).add(value)
+    def peer(raw):
+        ip=remote_ip(ctx,raw)
+        return ip if ip and any(ipaddress.ip_address(ip) in net for net in PRIVATE_NETS[:3]) else ''
+    for raw in history_lines():
+        if len(raw)>500: continue
+        line=re.sub(r'^(?:: \d+:\d+;|\s*\d+\s+)?\s*(?:sudo\s+)?(?:/usr/(?:s?bin)/)?','',raw)
+        if not re.fullmatch(r'[\w\s.@:/=,+-]+',line,re.ASCII): continue
+        parts=line.split()
+        if not parts: continue
+        cmd,*args=parts
+        try:
+            if cmd in ('ssh','sftp','ssh-copy-id'):
+                port=22
+                while args and args[0].startswith('-'):
+                    opt=args.pop(0)
+                    if opt in ('-p','-P'): port=portnum(args.pop(0))
+                    elif re.fullmatch(r'-[pP]\d+',opt): port=portnum(opt[2:])
+                    elif opt in ('-i','-l'): args.pop(0)
+                    elif not re.fullmatch(r'-[46vqT]+',opt): raise ValueError
+                if len(args)==1 and (ip:=peer(args[0].split('@')[-1])):
+                    add('ssh',(ip,port))
+            elif cmd in ('curl','wget') and args and all(re.fullmatch(r'-[sSIfLq]+',x) for x in args[:-1]):
+                u,h,p=parse_url(args[-1])
+                if peer(h) and u.path in ('','/'):
+                    add(u.scheme,u.scheme+'://'+hostport(h,p)+'/')
+            elif cmd in ('dig','nslookup','host'):
+                server=next((v[1:] for v in args if v.startswith('@')),'') if cmd=='dig' else (args[-1] if len(args)==2 else '')
+                if peer(server): add('dns',peer(server))
+            elif cmd in ('mysql','mariadb'):
+                m=re.search(r'(?:^|\s)(?:-h\s*|--host=)([\d.]+)(?=\s|$)',line)
+                port=re.search(r'(?:^|\s)(?:-P\s*|--port=)(\d+)(?=\s|$)',line)
+                if m and peer(m[1]): add('sql',(peer(m[1]),portnum(port[1]) if port else 3306))
+            elif cmd in ('useradd','adduser') and args and re.fullmatch(r'[a-z_][\w-]{0,31}',args[-1]):
+                if all(opt in ('-m','--create-home','--disabled-password') for opt in args[:-1]):
+                    add('user',args[-1])
+            elif cmd in ('setquota','edquota','quota'):
+                m=re.match(r'(?:setquota|edquota|quota)\s+-([ug])\s+([a-z_][\w-]{0,31})(?:\s|$)',line)
+                if m: add('quota',(m[2],'user' if m[1]=='u' else 'group'))
+            elif cmd in ('setfacl','getfacl','mkdir','chmod','chgrp','chown') and args:
+                d=args[-1]
+                if re.fullmatch(r'/(?:srv|home|opt|mnt|var/www)/[\w./-]+',d) and '..' not in d:
+                    directory=Path(d).resolve()
+                    if str(directory)==d.rstrip('/') and directory.is_dir():
+                        add('acl' if cmd.endswith('facl') else 'dirs',str(directory))
+            elif cmd in ('apt','apt-get') and 'install' in args:
+                pkgs=tuple(approved_package(v) for v in args[args.index('install')+1:] if v not in ('-y','--yes'))
+                if len(set(pkgs))==len(pkgs)==3: add('packages',pkgs)
+            elif cmd=='ansible-playbook':
+                m=re.fullmatch(r'ansible-playbook\s+-i\s+([\w./-]+)\s+([\w./-]+\.ya?ml)',line)
+                if m and '..' not in line:
+                    for base in (Path.cwd(),Path.home(),Path.home()/'ansible',Path('/etc/ansible')):
+                        paths=[(base/v).resolve() for v in m.groups()]
+                        if all(any(d.is_relative_to(r) for r in (Path.cwd(),Path.home(),Path('/etc/ansible'))) and d.is_file() for d in paths):
+                            add('ansible',tuple(map(str,paths)))
+        except (Pending,ValueError,IndexError,OSError,RuntimeError): continue
+    ctx.cache['hints']={k:unique(v) for k,v in hints.items() if len(v)==1}
+    return ctx.cache['hints']
+
+
+def recent_local_user(ctx,node):
+    events,_=recent_events(ctx,'accounts',programs=('useradd','adduser'),files=('/var/log/auth.log','/var/log/syslog'))
+    names=set()
+    for e in events:
+        m=re.search(r'(?:^|useradd\[\d+\]:\s+)new user: name=([a-z_][\w-]{0,31}), UID=(\d+),',e.message)
+        if m and 1000<=int(m[2])<65534: names.add(m[1])
+    login=unique(names) if names else history_hints(ctx).get('user')
+    if login:
+        ctx.suggest(node+'_user',login,'журнал useradd' if names else 'подсказка из history')
+
+
+def infer_parameters(ctx,keys,aliases):
+    hints=history_hints(ctx)
+    source='подсказка из history'
+    if 'inventory' in keys and 'ansible' in hints and not ctx.get('inventory'):
+        inv,play=hints['ansible']
+        ctx.suggest('inventory',inv,source)
+        ctx.suggest('playbook',play,source)
+    if 'package1' in keys and 'packages' in hints:
+        for i,pkg in enumerate(hints['packages'],1):
+            ctx.suggest('package'+str(i),pkg,source)
+    if 'quota_name' in keys:
+        quota=hints.get('quota')
+        if not quota:
+            # One quota with both limits set; verify via quota / xfs_quota on the correct mount.
+            limits=set()
+            for flag,scope in [('-au','user'),('-ag','group')]:
+                try: rows=output('repquota',flag,timeout=2).splitlines()
+                except Pending: continue
+                for line in rows:
+                    m=re.match(r'^([a-z_][\w.-]{0,31})\s+[-+]{2}\s+\d+\s+(\d+)\s+(\d+)\b',line)
+                    if m and 0<int(m[2])<int(m[3]): limits.add((m[1],scope))
+            quota=unique(limits)
+        if quota:
+            ctx.suggest('quota_name',quota[0],source if 'quota' in hints else 'repquota')
+            ctx.suggest('quota_type',quota[1],source if 'quota' in hints else 'repquota')
+    if 'data_dir' in keys:
+        directory=hints.get('acl') if ctx.ticket==('asos',5) else ''
+        ctx.suggest('data_dir',directory or hints.get('dirs'),source)
+        if not ctx.get('data_dir') and ctx.get('quota_type')=='user' and ctx.get('quota_name'):
+            d=Path('/home')/ctx.get('quota_name')
+            if d.parent==Path('/home') and not d.is_symlink() and d.is_dir():
+                ctx.suggest('data_dir',d,'домашний каталог пользователя с квотой')
+        if ctx.get('data_dir') and 'reader' in keys:
+            try: acl=output('getfacl','-cp','--',ctx.get('data_dir'),timeout=2)
+            except Pending: acl=''
+            users=re.findall(r'(?m)^user:([\w.-]+):([rwx-]{3})(?:\s+#effective:([rwx-]{3}))?',acl)
+            for key,perm in [('reader','r-'),('writer','rw')]:
+                ctx.suggest(key,unique(u for u,p,e in users if (e or p).startswith(perm)),'getfacl: права на каталог')
+    if 'db_host' in keys and 'sql' in hints:
+        ip,p=hints['sql']
+        if not aliases.get('db_host') or ip in aliases['db_host']:
+            ctx.suggest('db_host',ip,source)
+            if ip==ctx.get('db_host'): ctx.suggest('db_port',p,source)
+    if 'dns' in keys and 'dns' in hints:
+        ctx.suggest('dns',hints['dns'],source)
+    if ('web_url' in keys or 'monitor_url' in keys) and ctx.ticket!=('asos',27):
+        url=hints.get('http') or hints.get('https')
+        if url and (ctx.ticket!=('poks',23) or parse_url(url)[2]==8080):
+            ctx.suggest('monitor_url' if 'monitor_url' in keys else 'web_url',url,source)
+        if 'https_url' in keys: ctx.suggest('https_url',hints.get('https'),source)
+
+
 def ssh_targets(ctx):
     """Only literal addresses from simple client profiles. Never run ssh config/Match exec."""
     result=set()
@@ -3039,6 +3207,21 @@ def ssh_targets(ctx):
     return result
 
 
+def recorded_ssh_host(ctx):
+    # Only literal lab IPs. Hashed hostnames and key material are ignored.
+    try: lines=read_text(Path.home()/'.ssh/known_hosts',100000,tail=True).splitlines()
+    except (OSError,Pending): return None
+    peers=set()
+    for line in lines:
+        parts=line.split()
+        if len(parts)<3: continue
+        m=re.fullmatch(r'(?:\[([\d.]+)\]:(\d{1,5})|([\d.]+))',parts[0])
+        if m and (ip:=remote_ip(ctx,m[1] or m[3])) and not ip.startswith('169.254.'):
+            try: peers.add((ip,portnum(m[2] or 22)))
+            except Pending: continue
+    return unique(peers)
+
+
 def discover_ssh(ctx, key, aliases):
     incoming,outgoing,ports=ssh_connections(ctx)
     logins,_=ssh_logins(ctx)
@@ -3047,13 +3230,25 @@ def discover_ssh(ctx, key, aliases):
     known=ctx.get(key)
     if not known and active:
         ctx.suggest(key,active[0],'открытое исходящее соединение ssh')
-    if not ctx.get(key) and ctx.ticket in (('asos',1),('asos',25)):
+    if not outgoing and not incoming and not any(s.accepted for s in logins) and not ctx.get(key) and ctx.ticket in (('asos',1),('asos',25)):
         profile=unique(ssh_targets(ctx))
         if profile and not aliases:
             ctx.suggest(key,profile[0],'единственный адрес в ~/.ssh/config')
             ctx.suggest('ssh_port',profile[1],'профиль клиента SSH')
     if active and ctx.get(key)==active[0]:
         ctx.suggest('ssh_port',active[1],'открытое соединение ssh')
+    if not outgoing and not incoming and not any(s.accepted for s in logins):
+        hinted=history_hints(ctx).get('ssh')
+        if hinted and (not aliases or hinted[0] in aliases) and ctx.ticket in (
+                ('asos',1),('asos',25),('asos',19),('poks',14),('poks',18)):
+            if ctx.ticket not in (('poks',14),('poks',18)) or hinted[1]==2222:
+                ctx.suggest(key,hinted[0],'подсказка из history')
+                if ctx.get(key)==hinted[0]: ctx.suggest('ssh_port',hinted[1],'подсказка из history')
+    if not outgoing and not incoming and not logins and not aliases and not ctx.get(key) and ctx.ticket in (('asos',1),('asos',25)):
+        known_host=recorded_ssh_host(ctx)
+        if known_host:
+            ctx.suggest(key,known_host[0],'единственный адрес в known_hosts')
+            ctx.suggest('ssh_port',known_host[1],'known_hosts')
     peer=unique(s.peer for s in paired) or unique(s.peer for s in logins if s.accepted)
     ctx.suggest('client_ip',peer,'адрес входа из журнала SSH')
     peer=ctx.get('client_ip')
@@ -3125,11 +3320,12 @@ def discover_ansible(ctx):
 
 def additional_defaults(ctx,keys,node,aliases):
     # Only use endpoints explicitly recorded in local configuration or a live connection.
-    if 'time_source' in keys and not ctx.get('time_source'):
+    clock='srv1' if ctx.ticket==('poks',7) else 'time_source'
+    if clock in keys and not ctx.get(clock):
         try:
             rows=output('chronyc','-n','sources',timeout=2).splitlines()
             sources=[s[1] for line in rows if len(s:=line.split())>1 and s[0] in ('^*','=*') and remote_ip(ctx,s[1])]
-            ctx.suggest('time_source',unique(sources),'выбранный источник chrony')
+            ctx.suggest(clock,unique(sources),'выбранный источник chrony')
         except Pending: pass
     if 'web_package' in keys:
         choices={p for p in ('nginx','apache2') if binary(p)}
@@ -3147,10 +3343,6 @@ def additional_defaults(ctx,keys,node,aliases):
             if key in keys:
                 matches=[str(p) for d in roots for p in d.glob(pattern) if p.is_file() and not p.is_symlink()]
                 ctx.suggest(key,unique(matches),'единственный подходящий файл')
-    if ctx.ticket==('poks',8) and node in ('pc1','pc2'):
-        saved=saved_hostname()
-        if saved and saved not in ('debian','localhost','localhost.localdomain'):
-            ctx.suggest(node+'_name',saved,'/etc/hostname')
     if ctx.ticket==('asos',27):
         endpoints={(ip,p) for name,proto,ip,p in listening(ctx)
                    if name in ('apache2','nginx','httpd') and proto=='tcp' and p in (80,8080)}
@@ -3173,15 +3365,11 @@ def additional_defaults(ctx,keys,node,aliases):
 def discover(ctx,checks,roles,node,role_info,explicit_role):
     aliases=host_aliases(ctx)
     keys={p.key for c in checks for p in params_in(c)}
-    if 'inventory' in keys: discover_ansible(ctx)
     if 'mount_dir' in keys and not ctx.get('mount_dir'):
         try:
             ctx.suggest('mount_dir',nfs_share(),'findmnt: экспорт /srv/shared')
             ctx.suggest('nfs_test_path',ctx.get('mount_dir'),'корень ресурса NFS')
         except (OSError,Pending,KeyError,TypeError): pass
-    if 'dns' in keys and not ctx.get('dns'):
-        ip,src=configured_resolver(ctx)
-        ctx.suggest('dns',ip,src)
     if not explicit_role and node=='unknown':
         saved=saved_hostname()
         if saved:
@@ -3193,11 +3381,28 @@ def discover(ctx,checks,roles,node,role_info,explicit_role):
     for key,names in server_names.items():
         ips={v for name in names for v in aliases.get(name,()) if remote_ip(ctx,v)}
         targets[key]=ips
+    if 'client_mac' in keys: dhcp_hints(ctx)
+    if keys & {'server','srv1','dns','web_url','db_host','monitor_url','inventory','quota_name','package1','data_dir'}:
+        infer_parameters(ctx,keys,targets)
+    if 'dns' in keys and not ctx.get('dns'):
+        ip,src=configured_resolver(ctx)
+        ctx.suggest('dns',ip,src)
+    if 'inventory' in keys: discover_ansible(ctx)
     is_ssh=any(c.probe in ('sshd','ssh_history') or c.probe=='tcp' and c.args.get('ssh') for c in checks)
     if is_ssh:
         key='server' if 'server' in keys else 'srv1'
         incoming,outgoing,ports=discover_ssh(ctx,key,targets[key])
         generic=ctx.ticket in (('asos',1),('asos',25))
+        if not explicit_role and generic and 'server' not in ctx.values and {'client','srv'}<=set(roles):
+            if (incoming or any(s.accepted for s in ssh_logins(ctx)[0])) and not outgoing:
+                node,role_info='srv','по входящему сеансу или журналу SSH'
+            elif outgoing and not incoming:
+                node,role_info='client','по исходящему сеансу SSH'
+        if not explicit_role and ctx.ticket in (('poks',14),('poks',18)) and node=='unknown':
+            if 2222 in ports or any(x[1]==2222 for x in incoming):
+                node,role_info='srv1','по слушающему sshd'
+            elif ctx.get('srv1') or unique(targets['srv1']):
+                node,role_info='pc1','по адресу SSH-сервера'
         if not explicit_role and generic and node=='unknown' and {'client','srv'}<=set(roles):
             target=ctx.get('server')
             approved=target and remote_ip(ctx,target)
@@ -3215,11 +3420,25 @@ def discover(ctx,checks,roles,node,role_info,explicit_role):
             ctx.notes.append('Открытых исходящих соединений ssh с учебными узлами: '+str(len(outgoing))+'.')
     for key,ips in targets.items():
         if key in keys: ctx.suggest(key,unique(ips),'/etc/hosts')
+    if not explicit_role and node=='unknown' and ctx.ticket in (('poks',13),('asos',3)):
+        if ctx.get('client_mac'):
+            node,role_info=('rtr1' if 'rtr1' in roles else 'srv'),'по резервации или журналу выдачи DHCP'
+        else:
+            try: lease=probe_dhcp(ctx)
+            except (Pending,OSError): lease=None
+            if lease and lease.status=='ok':
+                node,role_info=('pc1' if 'pc1' in roles else 'client'),'по динамической аренде'
     if not explicit_role and node=='unknown':
         node,role_info=local_role(ctx,checks,roles,aliases)
         if node=='unknown' and ctx.ticket in (('asos',2),('asos',3),('asos',15),('asos',18),('poks',4),('poks',23),('poks',29)):
             if (ctx.ticket==('asos',2) and ctx.get('dns') or ctx.get('web_url') or ctx.get('db_host')):
                 node,role_info=('client' if 'client' in roles else 'pc1'),'по параметрам обращения к серверу'
+    if node=='unknown' and not explicit_role:
+        web_roles={c.role for c in checks if c.probe=='http'}
+        if ctx.get('web_url') and len(web_roles)==1 and web_roles<=set(roles):
+            node,role_info=unique(web_roles),'по обращению к веб-серверу'
+        elif ctx.get('dns') and 'client' in roles and ctx.ticket in (('asos',6),('asos',29)):
+            node,role_info='client','по настройкам DNS'
     if node=='client' and ctx.ticket==('asos',1) and not ctx.get('server'):
         ctx.suggest('server',ctx.get('server_ip'),'IP из схемы задания')
     if node in ('client','pc1','pc2','admin','limited','control') and 'web_url' in keys:
@@ -3231,6 +3450,14 @@ def discover(ctx,checks,roles,node,role_info,explicit_role):
         if host and remote_ip(ctx,host) and ctx.ticket in set(choices)|{('asos',9),('asos',19),('asos',20)}:
             port=8080 if ctx.ticket==('poks',23) else 80
             ctx.suggest('web_url','http://'+hostport(host,port)+'/','адрес узла и порт задания')
+    if ctx.ticket==('poks',8) and node in ('pc1','pc2'): recent_local_user(ctx,node)
+    if ctx.ticket==('asos',2) and node=='srv' and 'dns' not in ctx.values:
+        # Query this BIND server directly; client resolver behaviour stays a separate check.
+        bound={ip for name,proto,ip,p in listening(ctx) if name=='named' and p==53 and proto=='udp' and lab_ip(ip)}
+        if bound:
+            ip=sorted(bound,key=lambda x:(':' in x,ipaddress.ip_address(x).is_loopback,x))[0]
+            ctx.auto['dns']=(ip,'сокет BIND на сервере')
+            ctx.cache['local_bind']=True
     try: additional_defaults(ctx,keys,node,aliases)
     except (OSError,ValueError,Pending): pass
     return node,role_info
@@ -3318,6 +3545,7 @@ def report_text(doc):
             if x['status'] not in GOOD:
                 for cmd in x.get('commands',[]):
                     head.append('     $ '+cmd)
+                if x.get('expected'): head.append('     Ожидается: '+x['expected'])
     available=[r for r in rows if r['status'] not in ('other','skipped')]
     if any(r['status']=='other' for r in rows):
         head+=['','На этой ВМ: '+(report_counts(available) if available else 'нет доступных проверок')+'.']
@@ -3356,19 +3584,24 @@ def compact_text(doc):
     rows=[r for r in doc['rows'] if r['status']!='skipped']
     title=f'{SUBJECTS[doc["subject"]].split(",")[0]} № {doc["ticket"]}: {doc["title"]}'
     lines=[title,f'{verdict(rows)} • {report_counts(rows)}']
-    for note in doc.get('observations',[]): lines.append('  '+clean(note,280))
-    commands={}
     for r in rows:
         code={'ok':'+','fail':'−','other':'↗','pending':'?'}.get(r['status'],'?')
-        lines.append(f'{code} {r["id"]} {r["title"]} [{ROLES[r["role"]]}]')
-        if r['status']!='other':
-            info=r['note'].split(' На этой ВМ: ')[-1] if doc.get('node')=='unknown' else r['note']
-            if not info.startswith('Неясно, на каком узле'): lines.append('  '+clean(info,250))
-        if r['status'] not in GOOD:
-            for cmd in r.get('commands',[]): commands.setdefault(cmd,[]).append(r['id'])
-    if commands:
-        lines.append('\nПросмотр вручную (? — мало данных, ↗ — другой узел):')
-        for cmd,ids in commands.items(): lines.append('  '+', '.join(ids)+'  $ '+cmd)
+        line=f'{code} {r["id"]} [{ROLES[r["role"]]}] {r["title"]}'
+        note=r['note'].split(' На этой ВМ: ')[-1]
+        if r['status']!='other' and not note.startswith(('Неясно, на каком узле','Не определено автоматически:', 'Нужна демонстрация','Покажите результат')):
+            note=note.split(' Общие параметры')[0].split(' Нужны вход')[0].split(' Покажите ')[0].split(' Для зачёта')[0].split(' Укажите --set')[0]
+            line+=' — '+(clean(note,132).rsplit(' ',1)[0]+'…' if len(note)>132 else clean(note))
+        lines.append(line)
+    grouped={}
+    for r in rows:
+        if r['status'] in GOOD: continue
+        grouped.setdefault(tuple(r.get('commands',())),[]).append(r)
+    if grouped:
+        lines.append('\nПроверить вручную (замените шаблоны своими значениями):')
+        for cmds,items in grouped.items():
+            lines.append('  '+'; '.join(ROLES[role]+' '+', '.join(r['id'] for r in items if r['role']==role) for role in dict.fromkeys(r['role'] for r in items)))
+            for cmd in cmds: lines.append('    $ '+cmd)
+            for exp in dict.fromkeys(r['expected'] for r in items): lines.append('    → '+exp)
     return '\n'.join(lines)
 
 
@@ -3381,7 +3614,7 @@ def finish(doc,args):
         except OSError as e:
             print('Отчёт не записан: '+clean(e),file=sys.stderr)
             return 2
-        print(f'Отчёт для преподавателя: {txt}\nДанные для объединения: {js}')
+        print(f'Отчёт: {txt}' if concise else f'Отчёт для преподавателя: {txt}\nДанные для объединения: {js}')
     if any(x['status'] in BAD for x in rows): return 1
     return 2 if not any(x['status'] in GOOD for x in rows) or any(x['status'] in ('pending','other') for x in rows) else 0
 
@@ -3402,6 +3635,8 @@ def verify_check(ctx,c):
             measured=fn(ctx,**params)
             if partial and measured.status=='ok':
                 return pending(measured.note+' Для зачёта сверьте: '+marker.label+'.')
+            if measured.status=='fail' and any('history' in ctx.auto.get(p.key,('',''))[1] for p in params_in(c)):
+                return pending(measured.note+' Проверьте, относится ли команда из истории к билету.')
             if measured.status=='fail' and c.probe in ('http','tcp','ping','dns','dns_zone','ntp','chrony','domain_dns'):
                 if any(isinstance(v,Param) and v.key in ctx.auto for v in c.args.values()):
                     return pending(measured.note+' Сверьте автоматически найденный узел со схемой.')
@@ -3426,12 +3661,28 @@ def check_on_node(ctx,c,node):
         if node=='srv':
             evidence=inbound_proof(ctx,c)
             if evidence: return evidence
+            # A closed session is historical evidence; a fresh local banner is a different measurement.
+            logs,_=scoped_logins(ctx)
+            recent=[s for s in logs if s.accepted and 0<=now().timestamp()-s.time<=PAIR_WINDOW]
+            if recent and unique(s.peer for s in recent):
+                last=recent[-1]
+                note=f'{last.peer}: вход {last.method} в {log_time(last.time)} ({last.source}), сеанс не сопоставлен.'
+                if c.probe=='ping' and not ctx.get('server_ip') and not ctx.get('server'):
+                    return Result('ok',note+' Связь подтверждена на момент входа.')
+                if c.probe=='tcp':
+                    ip=ctx.get('server_ip') or unique(v for v in local_ips(ctx) if lab_ip(v) and not ipaddress.ip_address(v).is_loopback)
+                    if ip and ip in local_ips(ctx):
+                        try:
+                            m=ssh_banner(ctx,ip,ctx.get('ssh_port','22'))
+                            return pending(note+' Сейчас локально: '+m.note+' Нужен свежий ответ с клиента.')
+                        except (Pending,OSError): pass
+                return pending(note+' Проверьте с клиента.')
             return Result('other','Нет подтверждённого активного сеанса со второго узла. '+where)
         if node=='client' and not ctx.silent and not ctx.get('server'):
             try: ctx.value(SRV)
             except Pending as e: return pending(str(e))
         if node in ('unknown','client') and not ctx.get('server'):
-            return pending('Адрес SSH-сервера не определён. На клиенте укажите IP после имени скрипта, например: python3 proverka_biletov.py 192.168.1.1')
+            return pending('Не найден однозначный адрес SSH-сервера.')
         if node=='client':
             try: ips=resolve(ctx.get('server'))
             except Pending as e: return pending(str(e))
@@ -3440,7 +3691,7 @@ def check_on_node(ctx,c,node):
     if node=='unknown':
         note='Неясно, на каком узле выполняется проверка. '+where
         if c.probe in ('tool','packages','service','compose','container','db','dhcp_server','ip','nft','ospf','export','ovs',
-                       'sshd','hostname','ssh_history','fail2ban','dhcp','schedule','pkg_history','nfs','identity',
+                       'sshd','ssh_history','fail2ban','dhcp','schedule','pkg_history','nfs','identity',
                        'profile','apparmor','cups','rsnapshot','atop','ipsec','journal','docx','acl','quota','tunnel',
                        'tcp','ping','dns','dns_zone','resolve','domain_dns','http','ntp','chrony','ban_history'):
             observation=verify_check(ctx,c)
@@ -3449,6 +3700,9 @@ def check_on_node(ctx,c,node):
                 return observation
             note+=' На этой ВМ: '+observation.note
         return pending(note)
+    if node=='srv' and ctx.ticket==('asos',2) and c.probe in ('dns','dns_zone') and ctx.cache.get('local_bind'):
+        m=verify_check(ctx,c)
+        return Result(m.status,'Локально на сервере: '+m.note)
     if c.role!=node:
         if c.probe=='ssh_history':
             where+=' Запустите скрипт на сервере с правами чтения журнала. По SSH-приветствию способ входа не виден.'
@@ -3490,6 +3744,7 @@ def validate_report(v):
             raise ValueError('Пункт не совпадает с программой проверки билета.')
         observed.add(k)
         r['note']=clean(r['note'],700)
+        r.pop('expected',None)
         r.pop('commands',None)  # regenerate locally, never display commands from imported JSON
         when=datetime.fromisoformat(r['observed'])
         if when.utcoffset() is None: raise ValueError('В отчёте нет времени наблюдения.')
@@ -3694,7 +3949,6 @@ MANUAL_VIEW = {
 
 VIEW = {
     'ip':"ip -br address; grep -Eh '^[[:space:]]*(iface|address|netmask|source)' /etc/network/interfaces /etc/network/interfaces.d/* 2>/dev/null; networkctl --no-pager status",
-    'hostname':'hostnamectl; cat /etc/hostname',
     'ping':NETWORK_VIEW,
     'tcp':NETWORK_VIEW+'; ss -tnp',
     'sshd':SSH_CFG+'; ss -ltnp',
@@ -3738,9 +3992,107 @@ VIEW = {
 }
 
 
+EXPECT = {
+    'ip':'Один и тот же IP/префикс на интерфейсе и в постоянной конфигурации.',
+    'ping':'Ответ от IP второй ВМ: bytes from. Если ICMP закрыт, проверьте SSH.',
+    'service':'active (running) и PID службы либо её живой процесс; для сети — нужный порт.',
+    'tool':'Абсолютный путь к установленной программе.',
+    'packages':'У каждого требуемого пакета статус ii и указана версия.',
+    'pkg_history':'Строка upgrade с переходом на более новую версию нужного пакета.',
+    'fail2ban':'Активный jail и нужные maxretry и bantime (в секундах).',
+    'ban_history':'Ban и Unban для одного IP; время соответствует bantime, рядом отказ SSH.',
+    'dns_zone':'Флаг aa, SOA и NS для зоны lab.test.',
+    'resolve':'getent возвращает тот же IP, что и DNS для этого имени.',
+    'domain_dns':'SRV-записи LDAP и Kerberos указывают на контроллер домена.',
+    'dhcp':'Динамический адрес и параметры аренды на интерфейсе клиента.',
+    'dhcp_server':'Активный DHCP-сервер слушает UDP/67.',
+    'identity':'В getent есть нужный логин и UID; в id — нужная группа, если задана.',
+    'access':'Обычный пользователь имеет нужные права на файл и проход по пути.',
+    'file':'Нужный файл или каталог существует и не пуст.',
+    'filepair':'Два разных файла, одинаковые контрольные суммы SHA-256.',
+    'acl':'Именованные записи user/group, mask:: и default: для наследования.',
+    'container':'Контейнер в состоянии Up, нужный образ и проброс порта.',
+    'quota':'У нужной записи лимиты блоков: 0 < soft < hard.',
+    'current_disk':'Каталог и / находятся на одном физическом диске, без нового loop.',
+    'journal':'Событие аутентификации с нужным временем, клиентом и результатом.',
+    'ipsec':'IKE в ESTABLISHED, CHILD_SA в INSTALLED, растут счётчики трафика.',
+    'ospf':'Сосед Full на нужном интерфейсе, область и маршруты соответствуют билету.',
+    'tunnel':'Тип туннеля, local/remote и маршрут через его интерфейс совпадают со схемой.',
+    'ovs':'Порты принадлежат нужному мосту; проверьте tag и trunks для VLAN 100, 200, 999.',
+    'ldap':'Одинаковые DN, entryUUID и entryCSN контрольной записи на обоих серверах.',
+    'samba_ou':'В списке есть OU=students в нужном домене.',
+    'samba_user':'В списке и свойствах есть учебная учётная запись с нужными атрибутами.',
+    'domain_group':'В группе перечислены нужные учётные записи, при импорте — из CSV.',
+    'cups':'Очередь включена, принимает задания; проверьте адрес и принтер по умолчанию.',
+    'nft':'Цепочка hook input; проверьте порядок разрешения, log и drop/reject.',
+    'schedule':'Команда задания и время совпадают; таймер активен или работает cron.',
+    'profile':'Сохранены адрес сервера, требуемый порт и протокол профиля.',
+    'docx':'В ответе .desktop для LibreOffice Writer у обычного пользователя.',
+    'artifacts':'Есть непустые inventory и playbook, в inventory указан целевой узел.',
+    'ansible_recap':'PLAY RECAP нужного узла: failed=0, unreachable=0; сравните changed в двух запусках.',
+    'distinct':'Значения разные и относятся к указанным объектам.',
+    'chrony':'У источника ^* или =*, Leap status: Normal.',
+    'ntp':'Источник выбран, Reach не нулевой; ответ NTP от IP сервера.',
+    'ntp_access':'allow для учебной сети, другой адрес не разрешён.',
+    'rsnapshot':'Есть /etc, snapshot_root и retain daily 7; проверьте поколения копий.',
+    'backup_sample':'Контрольный файл присутствует в полной копии.',
+    'apparmor':'Профиль nginx загружен, в режиме enforce — активная защита процесса.',
+    'nfs':'Источник сервер:/srv/shared, тип nfs или nfs4, нужная точка монтирования.',
+    'export':'Экспорт /srv/shared для требуемого клиента или сети.',
+    'certificate':'Проверка цепочки и имени web.campus.test проходит без ошибок.',
+    'atop':'В действующей настройке интервал 420 секунд.',
+    'avbase':'В каталоге есть непустые файлы баз .cvd или .cld.'
+}
+
+
+def expected_for(ctx,c,s,n):
+    a=c.args
+    probe=c.probe
+    if probe=='manual':
+        if (s,n)==('asos',15): return 'В SHOW GRANTS права на чтение и изменение данных только своей БД. Сверьте результат операций отдельно.'
+        if (s,n,c.stage)==('poks',25,'2'): return 'В PNetLab дата снимка PC-1 раньше обновления в dpkg.log.'
+        if 'playbook' in c.title.lower() or 'Ansible' in c.title:
+            return 'PLAY RECAP целевого узла: ok>0, failed=0, unreachable=0. '+c.proof
+        return c.proof
+    if probe=='tcp':
+        if a.get('blocked'): return 'Нет соединения; с разрешённого ПК тот же IP и порт доступны.'
+        if a.get('ssh'): return 'Строка SSH-2.0-… от сервера. Это подтверждает SSH, но не способ входа.'
+        return 'Соединение с нужным адресом и портом: succeeded или open.'
+    if probe=='ssh_history':
+        return f'Accepted publickey и Failed (минимум {a.get("failures",1)}) для одного логина и IP за 15 мин.'
+    if probe=='sshd':
+        if a['case']=='keys': return 'pubkeyauthentication yes; для root permitrootlogin no/prohibit-password либо равный запрет.'
+        return 'port 2222, allowusers netuser, maxauthtries 2, banner — непустой файл.'
+    if probe=='db':
+        return {'counts':'Две таблицы, COUNT(*) = 2 в каждой, есть фамилия студента.',
+                'fk':'Внешний ключ между таблицами либо совпадающие значения связанных полей.',
+                'tables':'В учебной БД есть таблицы приложения.'}.get(a.get('check'),'Учебная БД есть в SHOW DATABASES.')
+    if probe=='http':
+        if a.get('mode')=='basic_challenge': return 'HTTP 401 и WWW-Authenticate: Basic.'
+        if a.get('mode')=='https_redirect': return 'HTTP 301/302/303/307/308 и Location: https:// с тем же именем.'
+        return 'HTTP 2xx'+(' без ошибок TLS' if a.get('https') else '')+(' и нужный текст в теле страницы.' if a.get('marker') else ', страница приложения открывается.')
+    if probe=='compose':
+        return {'pair':'Оба сервиса Up в общей сети Compose.','single':'Compose доступен, у проекта есть запущенный контейнер.',
+                'publish':'Порт опубликован, приложение отвечает по HTTP.',
+                'persist':'Том MariaDB доступен для записи, у приложения опубликован 8080.'}[a.get('mode','single')]
+    if probe=='dns':
+        return {'PTR':'PTR возвращает исходное полное имя.','CNAME':'CNAME ведёт на имя веб-сервера.'}.get(a.get('typ'),'В ANSWER есть A с нужным IPv4 из схемы.')
+    if probe=='dhcp_server' and a.get('ip'): return 'Действующая аренда с тем же IP и MAC, что в резервации и DHCPACK.'
+    if probe=='dhcp' and a.get('expected'): return 'Аренда 10.20.20.5/28, DNS 10.20.10.10, шлюз 10.20.20.1.' if s=='poks' else 'Адрес аренды совпадает с зарезервированным для MAC клиента.'
+    if probe=='pkg_history' and a.get('mode')=='reinstalled': return 'remove или purge, затем install того же пакета; сейчас он установлен.'
+    if probe=='nfs' and a.get('auto'): return 'Для этого экспорта есть запись в fstab или активный .mount/.automount.'
+    if probe=='distinct' and (s,n)==('poks',8): return 'Логины на PC-1 и PC-2 различаются.'
+    if probe=='identity' and a.get('nologin'): return 'Последнее поле passwd — nologin или false, либо вход запрещён иным способом.'
+    if probe=='fail2ban' and a.get('tries'): return f"Нужный jail активен, maxretry={a['tries']}, bantime={a['seconds']} с."
+    return EXPECT[probe]
+
+
 def commands_for(ctx,c,s,n):
     probe=c.probe
     if probe=='manual':
+        if (s,n)==('poks',14): return ['ss -tnp state established', SSH_LOG+'  # на SRV-1']
+        if (s,n)==('poks',23): return ['curl -q -siS --max-time 5 http://IP_СЕРВЕРА:8080/ | head -c 1500']
+        if (s,n)==('asos',15): return ['mariadb -h IP_СЕРВЕРА -u ЛОГИН -p ИМЯ_БД -e "SHOW GRANTS; SHOW TABLES;"']
         if s=='poks' and ('playbook' in c.title.lower() or n==1 and c.role=='srv2'):
             return [ANSIBLE_VIEW]
         return [MANUAL_VIEW[s][n]]
@@ -3750,7 +4102,7 @@ def commands_for(ctx,c,s,n):
         return ['ps -eo pid,user,comm; ss -lntup']
     if probe=='tool': return ['command -v '+' '.join(c.args['names'])]
     if probe=='packages' and all(isinstance(pkg,str) for pkg in c.args['sets']):
-        return ['dpkg-query -W '+' '.join(p.replace('|',' ') for p in c.args['sets'])]
+        return ['dpkg -l '+' '.join(p.replace('|',' ') for p in c.args['sets'])]
     if probe=='distinct' and s=='asos' and n==13: return ['apache2ctl -S; cat /etc/hosts']
     def setting(key):
         value=c.args.get(key,'')
@@ -3758,17 +4110,76 @@ def commands_for(ctx,c,s,n):
     if probe in ('ping','tcp'):
         try:
             ip=addr(str(setting('host')))
-            if lab_ip(ip):
-                if probe=='ping': return [f'ip route get {ip}',f'ping -c 2 -W 2 {ip}']
-                return [f'ip route get {ip}',f'nc -vz -w 3 {ip} {portnum(setting("port"))}']
-        except Pending: pass
+            if not lab_ip(ip) or ipaddress.ip_address(ip).is_loopback or '%' in ip: ip='IP_СЕРВЕРА'
+        except (ValueError,Pending): ip='IP_СЕРВЕРА'
+        if probe=='ping': return [f'ping -c 2 -W 2 {ip}']
+        try: port=portnum(setting('port'))
+        except Pending: return [VIEW[probe]]
+        if c.args.get('ssh') and not c.args.get('blocked'):
+            return [f'timeout 5 nc -w 3 {ip} {port} | head -n 1']
+        return [f'nc -vz -w 3 {ip} {port}']
     if probe=='http':
+        url='http://IP_СЕРВЕРА:ПОРТ/'
+        if c.args.get('https'): url='https://ИМЯ_САЙТА/'
+        elif c.args.get('port'): url='http://IP_СЕРВЕРА:'+str(c.args['port'])+'/'
         try:
             u,h,p=parse_url(setting('url'))
-            if lab_ip(h):
-                return [f'curl --max-time 5 -sS -o /dev/null -w "%{{http_code}}\\n" {u.scheme}://{hostport(h,p)}/']
+            if re.fullmatch(r'[A-Za-z0-9._:/-]+',h) and re.fullmatch(r'[/\w.-]*',u.path,re.ASCII):
+                url=u.scheme+'://'+hostport(h,p)+(u.path or '/')
         except (ValueError,Pending): pass
-    if probe=='dns' and s=='asos' and n==24: return ['cat /etc/resolv.conf; resolvectl status']
+        return [f'curl -q -siS --max-time 5 {url} | head -c 1500']
+    if probe=='domain_dns':
+        zone=c.args['domain']
+        return [f'dig +short _ldap._tcp.{zone} SRV; dig +short _kerberos._tcp.{zone} SRV']
+    if probe in ('dns','dns_zone'):
+        typ=c.args.get('typ','A')
+        try: server=addr(str(setting('server')))
+        except Pending: server=''
+        prefix='dig '+('@'+server+' ' if server and '%' not in server and lab_ip(server) else '')
+        if probe=='dns_zone': return [prefix+'lab.test SOA; '+prefix+'lab.test NS']
+        try: name=addr(setting('name')) if typ=='PTR' else dnsname(setting('name'))
+        except Pending: name='IP_УЗЛА' if typ=='PTR' else 'ИМЯ_УЗЛА'
+        if '%' in name: name='IP_УЗЛА'
+        return [prefix+('-x '+name if typ=='PTR' else name+' '+typ)]
+    if probe=='sshd':
+        select='port|allowusers|maxauthtries|banner' if s=='poks' else 'pubkeyauthentication|permitrootlogin|passwordauthentication|kbdinteractiveauthentication|authenticationmethods'
+        return [f"sshd -T | grep -E '^({select}) '"]
+    if probe=='ssh_history':
+        return ["journalctl -b -u ssh -u sshd --no-pager -g 'Accepted|Failed' -n 25",
+                "grep -E 'sshd.*(Accepted|Failed)' /var/log/auth.log 2>/dev/null | tail -15"]
+    if probe=='fail2ban':
+        jail=setting('jail') or 'sshd'
+        if not re.fullmatch(r'[\w][\w.-]{0,60}',jail): jail='sshd'
+        return [f'fail2ban-client status {jail}; fail2ban-client get {jail} maxretry; fail2ban-client get {jail} bantime']
+    if probe=='dhcp_server':
+        if not c.args.get('ip'): return ['ss -ulnp "sport = :67"']
+        return ['tail -n 30 /var/lib/misc/dnsmasq.leases /var/lib/dhcp/dhcpd.leases 2>/dev/null',DHCP_VIEW]
+    if probe=='filepair': return ['sha256sum -- ФАЙЛ_1 ФАЙЛ_2']
+    if probe=='file':
+        path=str(setting('path'))
+        return ['ls -la -- '+path] if re.fullmatch(r'/[\w./-]+',path) else [FILES_VIEW]
+    if probe=='db' and s=='asos' and n==15:
+        if c.args.get('check')=='fk':
+            return ["mariadb -e 'SELECT TABLE_SCHEMA,TABLE_NAME,COLUMN_NAME,REFERENCED_TABLE_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE REFERENCED_TABLE_NAME IS NOT NULL;'"]
+        return ["mariadb -e 'SHOW DATABASES'","mariadb ИМЯ_БД -e 'SHOW TABLES; SELECT COUNT(*) FROM ТАБЛИЦА_1; SELECT COUNT(*) FROM ТАБЛИЦА_2;'"]
+    if probe=='compose':
+        commands=['docker compose ls; docker ps']
+        if c.args.get('mode') in ('persist','pair'):
+            commands.append("docker inspect -f '{{.Name}} {{json .NetworkSettings.Networks}} {{json .Mounts}}' КОНТЕЙНЕР_БД КОНТЕЙНЕР_САЙТА")
+        if c.args.get('mode')=='publish': commands.append('curl -q -sSi --max-time 5 http://127.0.0.1:ПОРТ/ | head -c 400')
+        return commands
+    if probe=='identity':
+        user=setting('user')
+        if re.fullmatch(r'[\w][\w.@-]*',user): return [f'getent passwd {user}; id {user}']
+        return [USER_VIEW,'id ЛОГИН']
+    if probe=='packages': return ['dpkg -l | grep "^ii"']
+    if probe=='pkg_history': return ["grep -E ' (upgrade|install|remove|purge) ' /var/log/dpkg.log | tail -n 30"]
+    if probe=='distinct':
+        if (s,n)==('poks',8): return [USER_VIEW,'id ЛОГИН']
+        if (s,n)==('poks',16): return ['dpkg -l | grep "^ii"']
+        return [USER_VIEW]
+    if probe=='certificate': return ['openssl verify -CAfile КОРЕНЬ.pem -verify_hostname web.campus.test САЙТ.pem']
+    if probe=='ldap': return ["ldapsearch -x -H ldap://IP_СЕРВЕРА -s base -b 'DN_ЗАПИСИ' dn entryUUID entryCSN"]
     return [VIEW[probe]]
 
 
@@ -3780,6 +4191,7 @@ def attach_commands(doc,ctx):
         if row['status'] in GOOD or row['status']=='skipped': continue
         c=by_id[row['id']]
         row['commands']=commands_for(ctx,c,s,n)
+        row['expected']=expected_for(ctx,c,s,n)
         if (s,n)==('poks',25) and c.probe=='manual' and c.stage=='2':
             row['note']='Снимок проверяется в PNetLab: откройте снимки PC-1 и сравните время с журналом обновления.'
     doc['verdict']=verdict(doc['rows'])
@@ -4050,10 +4462,12 @@ def run_ticket(a,parser,interactive=False,guided=False,batch=None):
     keys={p.key for c in checks for p in params_in(c)}
     try: values=profile_values(a.profile,a.subject,a.ticket) if a.profile else {}
     except (OSError,ValueError,TypeError,Pending) as e: parser.error(clean(e))
+    for old in ('server_name','pc1_name','pc2_name'): values.pop(old,None)
     invalid=values.keys()-keys
     if invalid: parser.error('Неизвестный параметр в профиле. Посмотрите --show: '+clean(', '.join(sorted(invalid))))
     for s in a.settings:
         k,sep,v=s.partition('=')
+        if sep and k in ('server_name','pc1_name','pc2_name'): continue
         if not sep or k not in keys: parser.error('Неизвестный параметр. Посмотрите --show: '+clean(k))
         values[k]=v
     if a.target:
@@ -4092,7 +4506,7 @@ def run_ticket(a,parser,interactive=False,guided=False,batch=None):
     rows=[]
     for stage in ('1','2'):
         selected=a.stage in ('all',stage)
-        if selected and batch is None: print(f'  Проверяю этап {stage}…',flush=True)
+        if selected and batch is None and (guided or a.full): print(f'  Проверяю этап {stage}…',flush=True)
         for idx,c in enumerate(checks):
             if c.stage!=stage: continue
             rid=row_id(c,idx)

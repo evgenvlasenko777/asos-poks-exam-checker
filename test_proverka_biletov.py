@@ -264,12 +264,12 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(role,'srv')
         self.assertEqual(self.ctx.get('client_ip'),self.peer)
         self.assertEqual(self.ctx.get('ssh_user'),'student')
-        self.assertEqual(exam.check_on_node(self.ctx,self.checks[2],role).status,'ok')
-        tcp=exam.check_on_node(self.ctx,self.checks[3],role)
+        self.assertEqual(exam.check_on_node(self.ctx,self.checks[1],role).status,'ok')
+        tcp=exam.check_on_node(self.ctx,self.checks[2],role)
         self.assertEqual(tcp.status,'ok')
         self.assertEqual(tcp.evidence['kind'],'ssh_session')
         self.assertIn('password',tcp.note)
-        history=exam.check_on_node(self.ctx,self.checks[5],role)
+        history=exam.check_on_node(self.ctx,self.checks[4],role)
         self.assertEqual(history.status,'pending')
         self.assertIn('по паролю: 1',history.note)
 
@@ -278,10 +278,10 @@ class EvidenceTests(unittest.TestCase):
         for change,age in [({'peer':'192.168.1.5'},1),({'port':45555},1),({},1200),
                            ({'peer':'127.0.0.1'},1),({'peer':'192.168.1.1'},1),({'accepted':False},1)]:
             self.events((age,'journalctl',self.login(**change)))
-            self.assertIsNone(exam.inbound_proof(self.ctx,self.checks[3]))
+            self.assertIsNone(exam.inbound_proof(self.ctx,self.checks[2]))
         self.events((1,'journalctl',self.login()))
         self.ctx.values['ssh_port']='2222'
-        self.assertIsNone(exam.inbound_proof(self.ctx,self.checks[3]))
+        self.assertIsNone(exam.inbound_proof(self.ctx,self.checks[2]))
 
     def test_same_user_and_client_refusal_required_no_duplicate_forwarded_log(self):
         key=self.login('publickey')+': ED25519 SHA256:must_not_be_in_report'
@@ -321,11 +321,11 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(self.ctx.get('ssh_port'),'2222')
         with patch.object(exam,'call',return_value=SimpleNamespace(returncode=1)), \
              patch.object(exam,'tcp_measurement',return_value=exam.Result('ok','Работает SSH')) as measurement:
+            self.assertEqual(exam.check_on_node(self.ctx,self.checks[1],node).status,'ok')
             self.assertEqual(exam.check_on_node(self.ctx,self.checks[2],node).status,'ok')
-            self.assertEqual(exam.check_on_node(self.ctx,self.checks[3],node).status,'ok')
             self.assertEqual(measurement.call_count,1)
         self.ctx.values['server']='192.168.1.2'
-        self.assertEqual(exam.check_on_node(self.ctx,self.checks[3],node).status,'pending')
+        self.assertEqual(exam.check_on_node(self.ctx,self.checks[2],node).status,'pending')
 
     def test_real_file_fallback_modern_and_legacy_dates(self):
         stamp=datetime.now(timezone.utc).replace(microsecond=0)
@@ -424,8 +424,95 @@ class EvidenceTests(unittest.TestCase):
             rows.append(row)
         doc=exam.make_report('asos',1,'work-1','srv',rows)
         exam.validate_report(doc)
-        rows[3]['evidence']['source']='192.168.1.1'
+        rows[2]['evidence']['source']='192.168.1.1'
         with self.assertRaises(ValueError): exam.validate_report(doc)
+
+
+    def test_history_selects_target_but_requires_live_ssh(self):
+        self.events()
+        self.ctx.cache['ssh_sockets']=([],[],set())
+        commands=['  22  sudo ssh -p 2222 user@192.168.1.2','ssh 192.168.1.1','ssh 8.8.8.8',
+                  'ssh 192.168.1.5; echo bad','curl -u user:SECRET http://192.168.1.4/',
+                  'ssh -oProxyCommand=foo 192.168.1.6','curl http://192.168.1.8:8080/']
+        with patch.object(exam,'history_lines',return_value=commands),patch.object(exam,'ssh_targets',return_value=set()), \
+             patch.object(exam,'host_aliases',return_value={}),patch.object(exam,'saved_hostname',return_value='debian'):
+            node,_=exam.discover(self.ctx,self.checks,['srv','client'],'unknown','',False)
+        self.assertEqual(node,'client')
+        self.assertEqual(self.ctx.get('server'),self.peer)
+        self.assertEqual(self.ctx.get('ssh_port'),'2222')
+        self.assertEqual(self.ctx.cache['hints']['http'],'http://192.168.1.8:8080/')
+        self.assertNotIn('SECRET',repr(self.ctx.cache))
+        with patch.object(exam,'tcp_measurement',return_value=exam.Result('fail','нет ответа')) as probe:
+            self.assertEqual(exam.check_on_node(self.ctx,self.checks[2],node).status,'pending')
+            probe.assert_called_once_with(self.ctx,self.peer,'2222',True,False)
+
+    def test_conflicting_targets_do_not_pick_one_or_execute_history(self):
+        lines=['ssh student@10.0.0.1','ssh 10.0.0.2','curl http://10.0.0.3/remove',
+               'curl https://user:secret@10.0.0.9','curl http://10.0.0.3/?password=abc',
+               'ssh $(touch /tmp/fake)','reboot','ssh 127.0.0.1']
+        with patch.object(exam,'history_lines',return_value=lines),patch.object(exam,'call',side_effect=AssertionError):
+            self.assertEqual(exam.history_hints(self.ctx),{})
+
+    def test_closed_session_separates_old_success_from_current_remote_access(self):
+        self.ctx.cache['ssh_sockets']=([],[],{22})
+        self.events((6,'journalctl',self.login()))
+        with patch.object(exam,'ssh_banner',return_value=exam.Result('ok','ответ SSH')):
+            self.assertIn('момент входа',exam.check_on_node(self.ctx,self.checks[1],'srv').note)
+            self.assertEqual(exam.check_on_node(self.ctx,self.checks[2],'srv').status,'pending')
+        self.events((1800,'journalctl',self.login()))
+        self.assertEqual(exam.check_on_node(self.ctx,self.checks[1],'srv').status,'other')
+
+    def test_dhcp_ack_needs_a_matching_active_lease(self):
+        self.ctx.ticket=('poks',13)
+        ip='10.20.20.5'
+        mac='52:54:00:12:34:56'
+        event=exam.Event(self.stamp,'journalctl',f'DHCPACK(ens18) {ip} {mac} pc1')
+        self.ctx.cache['events','dhcp']=([event],['journalctl'])
+        with patch.object(exam,'read_text',side_effect=exam.Pending('нет')):
+            exam.dhcp_hints(self.ctx)
+        self.assertEqual(self.ctx.get('client_mac'),mac)
+        with tempfile.TemporaryDirectory() as d,patch.object(exam,'output',return_value='UDP/67'), \
+             patch.object(exam,'probe_service',return_value=exam.Result('ok','dnsmasq')):
+            path=Path(d)/'lease'
+            for expires,status in [(1,'pending'),(0,'ok')]:
+                path.write_text(f'{expires} {mac} {ip} pc1 *\n')
+                self.assertEqual(exam.probe_dhcp_server(self.ctx,ip,self.ctx.get('client_mac'),str(path)).status,status)
+
+    def test_bind_local_query_not_client_resolver(self):
+        self.ctx.ticket=('asos',2)
+        self.ctx.cache['listeners']=[('named','udp','192.168.1.1',53)]
+        checks=exam.PLANS[self.ctx.ticket][1]
+        with patch.object(exam,'history_lines',return_value=[]),patch.object(exam,'configured_resolver',return_value=('10.0.0.1','resolver')):
+            exam.discover(self.ctx,checks,['srv','client'],'srv','',True)
+        with patch.object(exam,'query_dns',return_value=(0,[('www.lab.test',5,'web.lab.test')])) as query:
+            self.assertEqual(exam.check_on_node(self.ctx,checks[7],'srv').status,'ok')
+            self.assertEqual(query.call_args.args[0],'192.168.1.1')
+            self.assertEqual(exam.check_on_node(self.ctx,checks[4],'srv').status,'other')
+
+    def test_poks_useradd_must_be_verified_in_nss(self):
+        self.ctx.ticket=('poks',8)
+        event=exam.Event(self.stamp,'journalctl','new user: name=testusr, UID=1022, GID=1022, home=/home/testusr')
+        self.ctx.cache['events','accounts']=([event],['journalctl'])
+        exam.recent_local_user(self.ctx,'pc1')
+        self.assertEqual(self.ctx.get('pc1_user'),'testusr')
+        self.assertFalse(self.ctx.get('pc2_user'))
+        with patch.object(exam,'call',return_value=SimpleNamespace(stdout='testusr:x:1022:1022::/home/testusr:/bin/bash',returncode=0)) as run:
+            self.assertEqual(exam.check_on_node(self.ctx,exam.PLANS['poks',8][1][0],'pc1').status,'ok')
+            run.assert_called_once_with('getent','passwd','testusr')
+
+    @unittest.skipUnless(shutil.which('bash'),'Bash needed')
+    def test_bash_reads_unflushed_history_without_copying_it_to_reports(self):
+        launcher=Path(exam.__file__).with_name('start')
+        with tempfile.TemporaryDirectory() as d:
+            base=Path(d)/'check'
+            cmd='set -o history\nhistory -s "sudo apt install -y pkgtestone pkgtesttwo pkgtestthree"\nhistory -s "echo SECRET"\nsource "$1" p16 --report "$2"'
+            r=subprocess.run(['bash','--noprofile','--norc','-c',cmd,'bash',str(launcher),str(base)],
+                             stdin=subprocess.DEVNULL,text=True,capture_output=True,timeout=12,cwd=d)
+            report=base.with_suffix('.json').read_text()
+            self.assertIn('pkgtestthree',report)
+            self.assertIn('history',report)
+            self.assertNotIn('sudo apt',report)
+            self.assertNotIn('SECRET',report+r.stdout+r.stderr)
 
 
 class Automatic(unittest.TestCase):
@@ -441,7 +528,8 @@ class Automatic(unittest.TestCase):
             self.assertEqual({(d['subject'],d['ticket']) for d in docs},set(exam.PLANS))
             for d in docs:
                 for r in d['rows']:
-                    if r['status'] not in exam.GOOD: self.assertTrue(r['commands'])
+                    if r['status'] not in exam.GOOD:
+                        self.assertTrue(r['commands'] and r['expected'].strip())
 
     def test_partial_web_check_must_fetch_page_before_asking_for_marker(self):
         ctx=exam.Context({},True)
@@ -473,10 +561,10 @@ class Automatic(unittest.TestCase):
         names=set()
         for (s,n),(_,checks) in exam.PLANS.items():
             for c in checks:
-                if c.probe=='hostname': names.add((s,n))
+                if c.probe=='hostname' or any(p.key in ('server_name','pc1_name','pc2_name') for p in exam.params_in(c)): names.add((s,n))
                 cmds=exam.commands_for(exam.Context({},True),c,s,n)
                 self.assertTrue(cmds and all(cmd.strip() for cmd in cmds),(s,n,c.title))
-        self.assertEqual(names,{('asos',1),('poks',8)})
+        self.assertFalse(names)
 
 
 class Reports(unittest.TestCase):
