@@ -235,6 +235,198 @@ class Measurements(unittest.TestCase):
             self.assertIn('changed=0',m.note)
 
 
+
+class EvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.ctx=exam.Context({},True)
+        self.ctx.ticket=('asos',1)
+        self.ctx.cache['local_ips']={'192.168.1.1'}
+        self.checks=exam.PLANS['asos',1][1]
+        self.stamp=exam.now().timestamp()-1
+        self.peer='192.168.1.2'
+
+    def events(self,*messages):
+        self.ctx.cache.pop('ssh_logins',None)
+        self.ctx.cache['events','ssh']=([exam.Event(self.stamp-d,src,msg) for d,src,msg in messages],['journalctl'])
+
+    def login(self,method='password',peer=None,user='student',port=45217,accepted=True):
+        return f'{"Accepted" if accepted else "Failed"} {method} for {user} from {peer or self.peer} port {port} ssh2'
+
+    def active(self):
+        self.ctx.cache['ssh_sockets']=([('192.168.1.1',22,self.peer,45217)],[],{22})
+
+    def test_running_session_password_confirms_access_not_key(self):
+        self.active()
+        self.events((5,'journalctl',self.login()))
+        with patch.object(exam,'host_aliases',return_value={}),patch.object(exam,'saved_hostname',return_value='debian'):
+            role,_=exam.discover(self.ctx,self.checks,['srv','client'],'unknown','',False)
+        self.assertEqual(role,'srv')
+        self.assertEqual(self.ctx.get('client_ip'),self.peer)
+        self.assertEqual(self.ctx.get('ssh_user'),'student')
+        self.assertEqual(exam.check_on_node(self.ctx,self.checks[2],role).status,'ok')
+        tcp=exam.check_on_node(self.ctx,self.checks[3],role)
+        self.assertEqual(tcp.status,'ok')
+        self.assertEqual(tcp.evidence['kind'],'ssh_session')
+        self.assertIn('password',tcp.note)
+        history=exam.check_on_node(self.ctx,self.checks[5],role)
+        self.assertEqual(history.status,'pending')
+        self.assertIn('по паролю: 1',history.note)
+
+    def test_only_live_connection_with_matching_peer_and_source_port(self):
+        self.active()
+        for change,age in [({'peer':'192.168.1.5'},1),({'port':45555},1),({},1200),
+                           ({'peer':'127.0.0.1'},1),({'peer':'192.168.1.1'},1),({'accepted':False},1)]:
+            self.events((age,'journalctl',self.login(**change)))
+            self.assertIsNone(exam.inbound_proof(self.ctx,self.checks[3]))
+        self.events((1,'journalctl',self.login()))
+        self.ctx.values['ssh_port']='2222'
+        self.assertIsNone(exam.inbound_proof(self.ctx,self.checks[3]))
+
+    def test_same_user_and_client_refusal_required_no_duplicate_forwarded_log(self):
+        key=self.login('publickey')+': ED25519 SHA256:must_not_be_in_report'
+        for change,age in [({'user':'another'},5),({'peer':'192.168.1.4'},5),({},1300)]:
+            self.events((age,'journalctl',self.login(accepted=False,**change)),(0,'journalctl',key))
+            self.assertEqual(exam.probe_ssh_history(self.ctx).status,'pending')
+        refused=self.login(accepted=False)
+        self.events((20,'journalctl',refused),(20,'auth.log','srv1 sshd-session[505]: '+refused),
+                    (0,'auth.log','srv1 sshd[908]: '+key))
+        m=exam.probe_ssh_history(self.ctx)
+        self.assertEqual(m.status,'ok')
+        self.assertNotIn('must_not_be_in_report',m.note)
+        self.assertEqual(exam.probe_ssh_history(self.ctx,2).status,'pending')
+
+    def test_journal_filters_spoofed_stale_and_future_records(self):
+        def row(delta,exe):
+            return json.dumps({'MESSAGE':self.login('publickey'),'_EXE':exe,
+                               '__REALTIME_TIMESTAMP':str(int((self.stamp+delta)*1e6))})
+        exe='/usr/lib/openssh/sshd-session'
+        body='\n'.join([row(0,'/usr/bin/logger'),row(-60,exe),row(100,exe),row(-9999,exe),'not json'])
+        with patch.object(exam,'call',return_value=SimpleNamespace(stdout=body,returncode=0)) as run, \
+             patch.object(exam,'recent_since',return_value=self.stamp-7200):
+            events,_=exam.recent_events(self.ctx,'ssh',programs=('sshd','sshd-session'))
+            self.assertIn('-b',run.call_args.args)
+            self.assertEqual(len(events),1)
+            self.assertAlmostEqual(events[0].time,self.stamp-60,places=4)
+
+    def test_client_debian_active_ssh_no_set_and_closed_icmp(self):
+        self.events()
+        self.ctx.cache['local_ips']={'192.168.1.2'}
+        ss='0 0 192.168.1.2:42128 192.168.1.1:2222 users:(("ssh",pid=834,fd=3))'
+        with patch.object(exam,'output',side_effect=[ss,'']),patch.object(exam,'saved_hostname',return_value='debian'), \
+             patch.object(exam,'host_aliases',return_value={}):
+            node,_=exam.discover(self.ctx,self.checks,['srv','client'],'unknown','',False)
+        self.assertEqual(node,'client')
+        self.assertEqual(self.ctx.get('server'),'192.168.1.1')
+        self.assertEqual(self.ctx.get('ssh_port'),'2222')
+        with patch.object(exam,'call',return_value=SimpleNamespace(returncode=1)), \
+             patch.object(exam,'tcp_measurement',return_value=exam.Result('ok','Работает SSH')) as measurement:
+            self.assertEqual(exam.check_on_node(self.ctx,self.checks[2],node).status,'ok')
+            self.assertEqual(exam.check_on_node(self.ctx,self.checks[3],node).status,'ok')
+            self.assertEqual(measurement.call_count,1)
+        self.ctx.values['server']='192.168.1.2'
+        self.assertEqual(exam.check_on_node(self.ctx,self.checks[3],node).status,'pending')
+
+    def test_real_file_fallback_modern_and_legacy_dates(self):
+        stamp=datetime.now(timezone.utc).replace(microsecond=0)
+        with tempfile.TemporaryDirectory() as d:
+            f=Path(d)/'auth.log'
+            f.write_text(stamp.isoformat()+' srv sshd-session[76]: '+self.login()+'\n'+
+                         (stamp-timedelta(days=1)).isoformat()+' srv sshd[876]: '+self.login('publickey')+'\n')
+            with patch.object(exam,'call',side_effect=exam.Pending('no journal')), \
+                 patch.object(exam,'recent_since',return_value=stamp.timestamp()-7200):
+                exam.recent_events(self.ctx,'ssh',programs=('sshd',),files=(str(f),))
+                logs,sources=exam.ssh_logins(self.ctx)
+            self.assertEqual(sources,['auth.log'])
+            self.assertEqual([x.method for x in logs],['password'])
+        event=exam.file_event('Dec 31 23:59:59 srv sshd[35]: '+self.login(),'auth.log',datetime(2027,1,1).timestamp())
+        self.assertEqual(datetime.fromtimestamp(event.time).year,2026)
+
+
+    @unittest.skipUnless(exam.binary('sshd') and shutil.which('ssh-keygen'),'OpenSSH server tools required')
+    def test_real_openssh_include_and_match_separate_student_root(self):
+        # sshd -T only; no listener, no access to the machine's private host keys.
+        self.events()
+        self.active()
+        with tempfile.TemporaryDirectory() as td:
+            d=Path(td)
+            subprocess.run(['ssh-keygen','-q','-t','ed25519','-N','','-f',str(d/'host')],check=True)
+            (d/'config').write_text(f'Include {d}/rules\n')
+            original=exam.output
+            def configured(tool,*args,**kw):
+                return original(tool,*args,'-f',str(d/'config'),'-h',str(d/'host'),**kw)
+            with patch.object(exam,'output',side_effect=configured):
+                for allowed in ('yes','no'):
+                    (d/'rules').write_text('Port 2250\nPermitRootLogin yes\nPubkeyAuthentication no\n'
+                                          f'Match User student Address {self.peer}\n PubkeyAuthentication {allowed}\n'
+                                          'Match User root\n PermitRootLogin no\n')
+                    m=exam.probe_sshd(self.ctx,'keys','student',self.peer,2250)
+                    self.assertEqual(m.status,'ok' if allowed=='yes' else 'fail',m.note)
+                    self.assertIn('PermitRootLogin=no',m.note)
+
+    def test_different_saved_ip_methods_and_prefix_mismatch(self):
+        for stanza,expected in [('iface ens18 inet static\n address 192.168.1.1/24',True),
+                               ('iface ens18 inet static\n address 192.168.1.1\n netmask 255.255.255.0',True),
+                               ('iface ens18 inet manual\n post-up ip addr add 192.168.1.1/24 dev ens18',True),
+                               ('iface ens18 inet static\n address 192.168.1.1/28',False),
+                               ('iface ens17 inet static\n address 192.168.1.1/24',False)]:
+            with patch.object(exam,'ifupdown_files',return_value=[('/etc/network/interfaces.d/lab',stanza)]), \
+                 patch.object(exam,'binary',return_value=None):
+                self.assertEqual(bool(exam.configured_static_address('ens18','192.168.1.1',24)),expected,stanza)
+
+    def test_ban_requires_matching_ssh_fail_and_duration(self):
+        start=exam.Event(self.stamp-60,'fail2ban.log','[sshd] Ban '+self.peer)
+        end=exam.Event(self.stamp,'fail2ban.log','[sshd] Unban '+self.peer)
+        self.ctx.cache['events','ban']=([start,end],[])
+        self.events((61,'journalctl',self.login(accepted=False)))
+        with patch.object(exam,'output',side_effect=['60','300','60']):
+            self.assertEqual(exam.probe_ban_history(self.ctx).status,'ok')
+            self.assertEqual(exam.probe_ban_history(self.ctx).status,'pending')
+            self.events((61,'journalctl',self.login(accepted=False,peer='192.168.1.5')))
+            self.assertEqual(exam.probe_ban_history(self.ctx).status,'pending')
+
+
+    def test_dns_reverse_uses_unique_address_without_grading_its_own_answer(self):
+        self.ctx.ticket=('asos',2)
+        self.ctx.values['dns']='10.0.0.53'
+        checks=exam.PLANS['asos',2][1]
+        host='web.lab.test'
+        ip='10.1.2.3'
+        reverse='3.2.1.10.in-addr.arpa'
+        with patch.object(exam,'query_dns',side_effect=[(0,[(host,1,ip)]),(0,[(reverse,12,host)])]) as query:
+            self.assertEqual(exam.verify_check(self.ctx,checks[2]).status,'pending')
+            self.assertEqual(exam.verify_check(self.ctx,checks[5]).status,'ok')
+            self.assertEqual(query.call_args.args[2],reverse)
+
+    def test_unusual_timer_name_and_reset_calendar(self):
+        def command(bin_name,cmd,*args,**kwargs):
+            return {'list-units':'lab.timer loaded active waiting\n',
+                    'cat':'OnCalendar=*-*-* 08:00:00\nUnit=lab.service\n',
+                    'show':'/usr/bin/systemctl restart dnsmasq.service'}[cmd]
+        with patch.object(exam,'binary',side_effect=lambda name: name=='systemctl'), \
+             patch.object(exam,'active_unit',return_value=True),patch.object(exam,'output',side_effect=command), \
+             patch.object(exam,'read_text',return_value=''):
+            m=exam.probe_schedule(self.ctx,'dnsmasq','08:00')
+            self.assertEqual(m.status,'ok',m.note)
+            self.assertIn('lab.timer',m.note)
+            with patch.object(exam,'output',return_value='OnCalendar=08:00\nOnCalendar=\nOnCalendar=09:00\n'):
+                self.assertEqual(exam.timer_check('lab.timer','08:00','dnsmasq').status,'pending')
+
+    def test_server_report_with_explicit_login_and_session_can_be_merged(self):
+        self.active()
+        self.events((2,'journalctl',self.login()))
+        rows=[]
+        for i,c in enumerate(self.checks):
+            m=exam.check_on_node(self.ctx,c,'srv') if c.role=='client' else exam.pending('нет данных')
+            row={'id':exam.row_id(c,i),'stage':c.stage,'role':c.role,'title':c.title,'observed':exam.now().isoformat(),
+                 'status':m.status,'note':m.note}
+            if m.evidence: row['evidence']=m.evidence
+            rows.append(row)
+        doc=exam.make_report('asos',1,'work-1','srv',rows)
+        exam.validate_report(doc)
+        rows[3]['evidence']['source']='192.168.1.1'
+        with self.assertRaises(ValueError): exam.validate_report(doc)
+
+
 class Reports(unittest.TestCase):
     def test_merge_requires_two_roles_same_target_and_recent_measurements(self):
         stamp=datetime.now(timezone.utc)
